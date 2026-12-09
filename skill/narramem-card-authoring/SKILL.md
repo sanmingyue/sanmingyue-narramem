@@ -5,9 +5,7 @@ description: 叙忆（Narramem）世界书、结构化变量单尾状态栏、�
 
 # 叙忆（Narramem）写卡与老卡转化 Skill
 
-> **原创声明**：本 Skill 配套的 **「叙忆（Narramem）」叙事与记忆架构** 由 **三明月（sanmingyue）** 原创设计。
-
-本 Skill 默认内置在叙忆插件中，也支持在「角色卡」页或「角色卡工坊 → 写卡必读」中一键导出为 `SKILL.md`，放入你自己的本地 AI IDE（**Antigravity / Claude Code / Cursor / Codex**）的 skills 目录后，即可直接在本地用大白话对话写卡，写完直接放进 SillyTavern 的 `data/<user>/narramem/worlds/<卡名>/` 目录即可秒玩！
+本 Skill 默认内置在叙忆插件中，也支持在「角色卡」页或「角色卡工坊 → 写卡必读」中一键导出为 `SKILL.md`，放入你自己的本地 AI IDE（**Antigravity / Claude Code / Cursor / Codex**）的 skills 目录后，即可直接在本地用大白话对话写卡，写完直接放进 SillyTavern 的 `data/<user>/narramem/worlds/<卡名>/` 目录即可秒玩。
 
 ---
 
