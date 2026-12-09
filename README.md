@@ -1,6 +1,6 @@
 # 叙忆 · Narramem
 
-为 SillyTavern（v1.19+）移植的双核插件，整合了独立界面、并发记忆、声明式变量状态栏、预设开关页与伪 IDE 写卡工具。
+为 SillyTavern（v1.18+ / v1.19+）移植的双核插件，整合了独立界面、并发记忆、声明式变量状态栏、预设开关页与伪 IDE 写卡工具。
 
 [English](README.en.md) · [安装教程](docs/INSTALL_GUIDE.md) · [模块使用教程](docs/USER_GUIDE.md) · [写卡教程](docs/CARD_AUTHORING_GUIDE.md) · [LICENSE](LICENSE) · [NOTICE](NOTICE)
 
@@ -43,40 +43,46 @@
 
 ---
 
-## 快速安装
+## 快速安装（免编译，自动获取最新版）
 
-> 环境要求：Node.js 20+、pnpm 9+、SillyTavern v1.19+（完整步骤见 [安装教程](docs/INSTALL_GUIDE.md)）
+> 环境要求：Node.js 20+、Git、SillyTavern v1.18+ / v1.19+（无需 `pnpm` 与本地编译；Windows / macOS / Linux / 安卓 Termux 通用，详细步骤见 [安装教程](docs/INSTALL_GUIDE.md)）
 >
 > **为什么不能只在酒馆「安装扩展」弹窗里填链接？**
-> SillyTavern 的内置扩展安装器只能安装纯前端脚本，无法自动安装后端 `Server Plugin`（`plugins/` 目录）与修改 `config.yaml`。如果先把仓库地址贴进酒馆弹窗，也能正常装上前端启动器，但仍需运行下面命令装好后端并**强制重启酒馆**生效。
+> SillyTavern 的内置扩展安装器只能安装纯前端脚本，无法自动安装后端 `Server Plugin`（`plugins/` 目录）与修改 `config.yaml`。如果先把仓库地址贴进酒馆弹窗，也能正常装上前端启动器，但仍需运行下面 2 行命令装好后端并**重启酒馆**生效。
+
+在你的 **SillyTavern 根目录** 打开终端，依次执行：
 
 ```bash
-git clone https://github.com/sanmingyue/sanmingyue-narramem.git
-cd sanmingyue-narramem
-pnpm install
-pnpm build:all
+# 1. 拉取预构建成品分支（GitHub Actions 随主分支自动更新，拉下来即最新版）
+git clone -b dist-plugin --depth 1 https://github.com/sanmingyue/sanmingyue-narramem.git plugins/narramem
 
-# 一键安装（默认直接启用叙忆入口；如不想接管默认首页可加 --no-takeover）
-node scripts/install.mjs --st-dir "/path/to/SillyTavern"
+# 2. 初始化并启用叙忆入口（如不想接管默认首页，末尾加 --no-takeover）
+node plugins/narramem/install.mjs
 ```
 
-**安装完成后请立即重启 SillyTavern**，重启后打开酒馆即直接进入叙忆（原版随时可点左下角「原版酒馆」或访问 `/classic` 切回）。
+**安装完成后请重启 SillyTavern**，重启后打开酒馆即直接进入叙忆（原版随时可点左下角「原版酒馆」或访问 `/classic` 切回）。
+
+### 后续更新（无需卸载重装）
+- **叙忆内一键更新**：有新版本时，左下角「设置」会提示 **「有更新」**，进入 **「设置 → 版本与在线更新」** 点 **「一键更新」** 后重启酒馆即可，不覆盖任何存档与卡。
+- **酒馆启动自动拉取**：在 SillyTavern 的 `config.yaml` 开启 `enableServerPluginsAutoUpdate: true` 后，每次启动酒馆会自动同步最新成品。
 
 ### 关闭接管或卸载
 ```bash
 # 仅关闭首页接管（还原 src/server-main.js，保留插件与数据）
-node scripts/restore.mjs --st-dir "/path/to/SillyTavern"
+node plugins/narramem/restore.mjs
 
 # 完整卸载插件并还原原文件（默认保留 data/<user>/narramem/ 下的存档与卡）
-node scripts/uninstall.mjs --st-dir "/path/to/SillyTavern"
+node plugins/narramem/uninstall.mjs
 ```
 
 ---
 
-## 测试与检查
+## 开发者源码构建与测试
 
 ```bash
-pnpm test   # 运行全部本地自动化测试（15 套 / 52 条）
+pnpm install
+pnpm build:all
+pnpm test   # 运行全部本地自动化测试（16 套 / 54 条）
 pnpm guard  # 运行密钥、隐私与模块边界检查
 ```
 

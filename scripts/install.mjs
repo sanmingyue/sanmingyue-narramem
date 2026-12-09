@@ -3,6 +3,7 @@
  * 叙忆 (Narramem) 一键安装脚本（默认启用可逆底层接管，安装后重启 SillyTavern 即可直接使用）
  * 用法：node scripts/install.mjs --st-dir "D:\path\to\SillyTavern" [--no-takeover]
  */
+import { execSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
@@ -11,6 +12,14 @@ import { enableTakeover } from '../server-plugin/dist/kernel/patcher.js';
 import { ensureDir, exists, writeAtomic } from '../server-plugin/dist/kernel/storage-adapter.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+function tryGit(cmd) {
+  try {
+    return execSync(cmd, { cwd: REPO_ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    return '';
+  }
+}
 
 function parseArgs(argv) {
   let stDir = '';
@@ -114,6 +123,20 @@ async function main() {
   if (await exists(skillSrc)) {
     await copyDir(skillSrc, path.join(pluginDst, 'skill'));
   }
+  await copyDir(path.join(REPO_ROOT, 'st-launcher'), path.join(pluginDst, 'st-launcher'));
+
+  const commit = tryGit('git rev-parse HEAD') || 'local';
+  const commitMsg = tryGit('git log -1 --pretty=%s') || 'source install';
+  const versionMeta = {
+    version: rawPkg.version,
+    commit,
+    commitShort: commit.slice(0, 7),
+    message: commitMsg,
+    builtAt: new Date().toISOString(),
+    repo: 'sanmingyue/sanmingyue-narramem',
+    branch: 'dist-plugin',
+  };
+  await writeAtomic(path.join(pluginDst, 'version.json'), `${JSON.stringify(versionMeta, null, 2)}\n`);
   console.log(`[narramem:install] 已安装自包含后端插件 → ${pluginDst}`);
 
   // 3. 确保 config.yaml 打开 enableServerPlugins

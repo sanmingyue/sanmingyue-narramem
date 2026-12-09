@@ -1,6 +1,6 @@
 # Narramem (叙忆)
 
-A reversible dual-core plugin for SillyTavern (v1.19+) combining a dedicated UI, concurrent memory runtime, declarative variable status bars, a preset workbench, and a Pseudo-IDE card studio.
+A reversible dual-core plugin for SillyTavern (v1.18+ / v1.19+) combining a dedicated UI, concurrent memory runtime, declarative variable status bars, a preset workbench, and a Pseudo-IDE card studio.
 
 [简体中文](README.md) · [Install Guide](docs/INSTALL_GUIDE.md) · [User Guide (ZH)](docs/USER_GUIDE.md) · [Card Authoring Guide](docs/CARD_AUTHORING_GUIDE.en.md) · [LICENSE](LICENSE) · [NOTICE](NOTICE)
 
@@ -43,38 +43,42 @@ Narramem brings a standalone narrative-and-memory engine into SillyTavern as a s
 
 ---
 
-## Quick Install
+## Quick Install (Zero-Build, Always Latest)
 
-> Requirements: Node.js 20+, pnpm 9+, SillyTavern v1.19+
+> Requirements: Node.js 20+, Git, SillyTavern v1.18+ / v1.19+ (no `pnpm` or local compiling needed; works on Windows / macOS / Linux / Android Termux)
 >
-> **Note on SillyTavern's built-in "Install Extension" Git URL dialog**: SillyTavern only installs frontend extensions from that dialog and does not install backend Server Plugins (`plugins/`). While pasting this repo URL there safely loads the frontend launcher, please run the installer below to deploy the backend Server Plugin, then **restart SillyTavern**.
+> **Note on SillyTavern's built-in "Install Extension" Git URL dialog**: SillyTavern only installs frontend extensions from that dialog and does not install backend Server Plugins (`plugins/`). While pasting this repo URL there safely loads the frontend launcher, please run the 2 commands below inside your SillyTavern root directory, then **restart SillyTavern**.
 
 ```bash
-git clone https://github.com/sanmingyue/sanmingyue-narramem.git
-cd sanmingyue-narramem
-pnpm install
-pnpm build:all
+# 1. Clone the auto-built dist-plugin branch (always up to date via GitHub Actions)
+git clone -b dist-plugin --depth 1 https://github.com/sanmingyue/sanmingyue-narramem.git plugins/narramem
 
-# Install and enable Narramem as default entry (pass --no-takeover to keep classic homepage)
-node scripts/install.mjs --st-dir "/path/to/SillyTavern"
+# 2. Initialize and enable Narramem as default entry (pass --no-takeover to keep classic homepage)
+node plugins/narramem/install.mjs
 ```
 
 **Restart SillyTavern immediately after installation.** Classic SillyTavern remains accessible anytime via `/classic` or `/?native=1`.
 
+### Updating (No Reinstall Needed)
+- **In-App 1-Click Update**: Open **Settings → Version & Online Update** inside Narramem and click **Update**, then restart SillyTavern. Your saves, cards, and presets are never touched.
+- **SillyTavern Auto-Update**: Enable `enableServerPluginsAutoUpdate: true` in SillyTavern's `config.yaml` so SillyTavern automatically pulls updates on startup.
+
 ### Disable Takeover or Uninstall
 ```bash
 # Disable root takeover only (keeps plugin and user data)
-node scripts/restore.mjs --st-dir "/path/to/SillyTavern"
+node plugins/narramem/restore.mjs
 
 # Full uninstall with byte-exact restore (preserves data/<user>/narramem/)
-node scripts/uninstall.mjs --st-dir "/path/to/SillyTavern"
+node plugins/narramem/uninstall.mjs
 ```
 
 ---
 
-## Local Tests
+## Development Build & Tests
 
 ```bash
+pnpm install
+pnpm build:all
 pnpm test
 pnpm guard
 ```

@@ -34,9 +34,30 @@ import {
 } from './utils/text-format';
 
 interface KernelStatus {
-  plugin: { id: string; name: string; version: string };
+  plugin?: { id: string; name: string; version: string };
+  pluginVersion?: string;
+  pluginCommit?: string;
   takeover: { enabled: boolean; mode: string; integrity: string; hasSentinel: boolean; hasBackup: boolean };
-  escapeRoutes: { classic: string; nativeQuery: string; parallelApp: string };
+  escapeRoutes?: { classic: string; nativeQuery: string; parallelApp: string };
+}
+
+interface UpdateCheckInfo {
+  ok: boolean;
+  repo: string;
+  branch: string;
+  currentVersion: string;
+  currentCommit: string;
+  currentCommitShort: string;
+  currentBuiltAt: string;
+  latestVersion: string;
+  latestCommit: string;
+  latestCommitShort: string;
+  latestMessage: string;
+  latestBuiltAt: string;
+  hasUpdate: boolean;
+  updateMethod: 'git' | 'archive';
+  checkedAt: string;
+  error?: string;
 }
 
 type WorldSummary = WorldSummaryItem;
@@ -87,6 +108,10 @@ const showPromptPreview = ref(false);
 const pendingTakeoverAction = ref<'enable' | 'disable' | null>(null);
 
 const kernel = ref<KernelStatus | null>(null);
+const updateInfo = ref<UpdateCheckInfo | null>(null);
+const checkingUpdate = ref(false);
+const applyingUpdate = ref(false);
+const updateAppliedNotice = ref('');
 const worlds = ref<WorldSummary[]>([]);
 const stLibraryCards = ref<StLibraryCardItem[]>([]);
 const saves = ref<SaveItem[]>([]);
@@ -836,6 +861,57 @@ async function onUploadStPng(ev: Event) {
   }
 }
 
+async function checkPluginUpdate(force = false) {
+  if (checkingUpdate.value) return;
+  checkingUpdate.value = true;
+  try {
+    const res = await apiRequest<UpdateCheckInfo>(
+      force ? '/kernel/update-check?force=1' : '/kernel/update-check',
+    );
+    updateInfo.value = res;
+    if (force) {
+      if (!res.ok) {
+        showToast(`检查更新失败：${res.error || '无法连接 GitHub'}`, 'warning');
+      } else if (res.hasUpdate) {
+        showToast(`发现新版本 ${res.latestVersion} (${res.latestCommitShort})`, 'info');
+      } else {
+        showToast('当前已是最新版本', 'success');
+      }
+    }
+  } catch (err: any) {
+    if (force) {
+      showToast(`检查更新失败：${err?.message || '网络异常'}`, 'warning');
+    }
+  } finally {
+    checkingUpdate.value = false;
+  }
+}
+
+async function applyPluginUpdateNow() {
+  if (applyingUpdate.value) return;
+  applyingUpdate.value = true;
+  try {
+    const res = await apiRequest<any>('/kernel/update-apply', {
+      method: 'POST',
+      body: {},
+    });
+    updateAppliedNotice.value =
+      res.message || '更新文件已写入，请重启 SillyTavern 以加载最新版本。';
+    if (updateInfo.value) {
+      updateInfo.value = {
+        ...updateInfo.value,
+        hasUpdate: false,
+        currentCommitShort: res.newCommitShort || updateInfo.value.latestCommitShort,
+      };
+    }
+    showToast('更新完成！请重启 SillyTavern 以生效', 'success');
+  } catch (err: any) {
+    showToast(`自动更新失败：${err?.message || String(err)}`, 'error');
+  } finally {
+    applyingUpdate.value = false;
+  }
+}
+
 async function confirmTakeoverAction() {
   const act = pendingTakeoverAction.value;
   if (!act) return;
@@ -896,6 +972,7 @@ onMounted(() => {
   window.addEventListener('resize', handleResize);
   document.addEventListener('visibilitychange', handleVisibilityChange);
   refreshAll(true);
+  void checkPluginUpdate(false);
 });
 
 onBeforeUnmount(() => {
@@ -1159,12 +1236,21 @@ onBeforeUnmount(() => {
 
         <button
           data-testid="nav-settings"
-          class="w-full px-2.5 py-2 rounded-lg text-xs cursor-pointer transition flex items-center gap-2"
+          class="w-full px-2.5 py-2 rounded-lg text-xs cursor-pointer transition flex items-center justify-between gap-2"
           :style="nav === 'settings' ? 'background: var(--accent-soft); color: var(--accent); font-weight: 600' : 'color: var(--fg-muted)'"
           @click="nav = 'settings'"
         >
-          <NmIcon name="settings" :size="14" />
-          <span>设置</span>
+          <span class="inline-flex items-center gap-2">
+            <NmIcon name="settings" :size="14" />
+            <span>设置</span>
+          </span>
+          <span
+            v-if="updateInfo?.hasUpdate && !updateAppliedNotice"
+            class="px-1.5 py-0.5 rounded-full text-[10px] font-semibold"
+            style="background: var(--accent); color: var(--accent-ink)"
+          >
+            有更新
+          </span>
         </button>
 
         <div class="flex items-center gap-1.5 pt-0.5">
@@ -1801,6 +1887,90 @@ onBeforeUnmount(() => {
       <!-- ==================== 视图 4：设置 ==================== -->
       <main v-else class="flex-1 overflow-y-auto p-4 sm:p-7 pb-24 lg:pb-10 nm-safe-top nm-reading-stage">
         <div class="max-w-3xl mx-auto space-y-5">
+          <!-- 0. 版本与在线更新 -->
+          <section data-testid="settings-updater" class="nm-surface border rounded-2xl p-5 space-y-3 text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <h2 class="text-sm font-bold" style="color: var(--fg-strong)">版本与在线更新</h2>
+                <span
+                  v-if="updateInfo?.hasUpdate && !updateAppliedNotice"
+                  class="px-2 py-0.5 rounded-full text-[10.5px] font-semibold"
+                  style="background: var(--accent); color: var(--accent-ink)"
+                >
+                  发现新版本
+                </span>
+                <span
+                  v-else-if="updateInfo?.ok && !updateInfo.hasUpdate"
+                  class="px-2 py-0.5 rounded-full text-[10.5px]"
+                  style="background: var(--bg-soft); color: var(--ok)"
+                >
+                  已是最新
+                </span>
+              </div>
+              <div class="flex items-center gap-2">
+                <button
+                  data-testid="btn-check-update"
+                  class="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border cursor-pointer disabled:opacity-50"
+                  style="border-color: var(--border)"
+                  :disabled="checkingUpdate || applyingUpdate"
+                  @click="checkPluginUpdate(true)"
+                >
+                  <NmIcon name="refresh" :size="12" />
+                  <span>{{ checkingUpdate ? '检查中…' : '检查更新' }}</span>
+                </button>
+                <NmPopconfirm
+                  v-if="updateInfo?.hasUpdate && !updateAppliedNotice"
+                  title="原地更新叙忆到最新版本？"
+                  desc="仅更新插件程序与界面文件，不卸载、不改动你的存档、角色卡与预设；完成后重启 SillyTavern 即生效。"
+                  confirm-text="立即更新"
+                  @confirm="applyPluginUpdateNow"
+                >
+                  <button
+                    data-testid="btn-apply-update"
+                    class="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-lg font-semibold cursor-pointer disabled:opacity-50"
+                    style="background: var(--accent); color: var(--accent-ink)"
+                    :disabled="applyingUpdate"
+                  >
+                    <NmIcon name="download" :size="12" />
+                    <span>{{ applyingUpdate ? '正在更新…' : '一键更新' }}</span>
+                  </button>
+                </NmPopconfirm>
+              </div>
+            </div>
+
+            <NmAlert v-if="updateAppliedNotice" tone="success">{{ updateAppliedNotice }}</NmAlert>
+            <NmAlert v-else-if="updateInfo && !updateInfo.ok && updateInfo.error" tone="warning">
+              无法连接 GitHub 检查更新（{{ updateInfo.error }}），不影响本地离线游玩。
+            </NmAlert>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div class="nm-soft border rounded-xl px-3 py-2 space-y-0.5" style="border-color: var(--border)">
+                <div style="color: var(--fg-muted)">当前已安装版本</div>
+                <div class="font-mono font-semibold" style="color: var(--fg-strong)">
+                  v{{ updateInfo?.currentVersion || kernel?.pluginVersion || kernel?.plugin?.version || '0.1.0' }}
+                  <span class="opacity-70 ml-1">({{ updateInfo?.currentCommitShort || kernel?.pluginCommit || 'local' }})</span>
+                </div>
+              </div>
+              <div class="nm-soft border rounded-xl px-3 py-2 space-y-0.5" style="border-color: var(--border)">
+                <div style="color: var(--fg-muted)">GitHub 最新成品版（dist-plugin）</div>
+                <div class="font-mono font-semibold" style="color: var(--fg-strong)">
+                  <template v-if="updateInfo?.latestCommitShort">
+                    v{{ updateInfo.latestVersion }}
+                    <span class="opacity-70 ml-1">({{ updateInfo.latestCommitShort }})</span>
+                  </template>
+                  <span v-else class="font-sans font-normal" style="color: var(--fg-muted)">尚未检查</span>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="updateInfo?.latestMessage" class="text-[11.5px] leading-relaxed" style="color: var(--fg-muted)">
+              最近更新说明：<span style="color: var(--fg)">{{ updateInfo.latestMessage }}</span>
+            </div>
+            <div class="text-[11px]" style="color: var(--fg-muted)">
+              原地更新无需卸载重装，不会覆盖任何存档、角色卡或预设。也可在 SillyTavern 的 <code>config.yaml</code> 中开启 <code>enableServerPluginsAutoUpdate: true</code>，让酒馆启动时自动拉取更新。
+            </div>
+          </section>
+
           <!-- 1. 外观与阅读排版 -->
           <section class="nm-surface border rounded-2xl p-5 space-y-3 text-xs">
             <h2 class="text-sm font-bold" style="color: var(--fg-strong)">外观与阅读排版</h2>
@@ -1954,7 +2124,14 @@ onBeforeUnmount(() => {
           :style="nav === item.id ? 'color: var(--accent); background: var(--accent-soft); font-weight: 600' : 'color: var(--fg-muted)'"
           @click="nav = item.id"
         >
-          <NmIcon :name="item.icon" :size="17" />
+          <span class="relative inline-flex">
+            <NmIcon :name="item.icon" :size="17" />
+            <span
+              v-if="item.id === 'settings' && updateInfo?.hasUpdate && !updateAppliedNotice"
+              class="absolute -top-0.5 -right-1 w-2 h-2 rounded-full"
+              style="background: var(--accent)"
+            />
+          </span>
           <span>{{ item.label }}</span>
         </button>
       </nav>

@@ -3,6 +3,7 @@ node_modules/
 **/node_modules/
 **/dist/
 server-plugin/web-dist/
+.dist-plugin-stage/
 .turbo/
 .vite/
 coverage/

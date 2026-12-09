@@ -7,7 +7,7 @@
 ## 安装前必看（2 件事）
 
 1. **为什么不能只在酒馆「安装扩展」弹窗里粘贴链接？**
-   SillyTavern 界面里的「输入扩展程序的 Git URL 以安装」只能安装纯前端脚本，**不会安装后端 `Server Plugin`（`plugins/` 目录）**，也无法自动开启 `config.yaml` 的插件开关。把仓库地址贴进那个弹窗可以装上前端入口面板（不会报错），但必须按下面步骤在终端运行一次安装脚本才能启用完整后端引擎。
+   SillyTavern 界面里的「输入扩展程序的 Git URL 以安装」只能安装纯前端脚本，**不会安装后端 `Server Plugin`（`plugins/` 目录）**，也无法自动开启 `config.yaml` 的插件开关。把仓库地址贴进那个弹窗可以装上前端入口面板（不会报错），但必须按下面 2 行命令装上后端插件才能启用完整引擎。
 2. **安装完成后必须重启 SillyTavern**
    叙忆默认开启可逆入口接管，安装完重启酒馆后直接进入叙忆界面；随时可通过左下角「原版酒馆」或 `/classic` 切回原版。
 
@@ -15,80 +15,79 @@
 
 ## 一、环境要求
 
-- **SillyTavern**：v1.19.0 及以上（建议先确认你的酒馆能正常启动）
-- **Node.js**：v20 及以上（检查命令：`node -v`）
-- **Git**：用于拉取仓库（检查命令：`git --version`）
-- **pnpm**：v9 及以上（若未安装，在终端运行一次 `npm install -g pnpm`）
+- **SillyTavern**：v1.18.0 / v1.19.0 及以上（建议先确认你的酒馆能正常启动）
+- **Node.js**：v20 及以上（酒馆本身已自带环境，无需额外装 `pnpm` 或编译）
+- **Git**：用于拉取预构建插件包（检查命令：`git --version`）
 
 > 如何确认 SillyTavern 根目录？
-> 打开你的酒馆文件夹，里面直接能看到 **`server.js`**、**`config.yaml`** 和 **`src/server-main.js`** 的那一层，就是根目录（例如 `D:\SillyTavern` 或 `~/SillyTavern`）。
+> 打开你的酒馆文件夹，里面直接能看到 **`server.js`**、**`config.yaml`** 和 **`src/server-main.js`** 的那一层，就是根目录（例如 Windows 的 `D:\SillyTavern`，或 Termux 的 `~/SillyTavern`）。
 
 ---
 
-## 二、全新安装步骤
+## 二、两步极速安装（推荐，免编译、自动获取最新版）
 
-### 1. 拉取并编译叙忆
-在**任意非酒馆目录**的空文件夹打开终端（Windows 用 PowerShell / CMD，macOS / Linux / Termux 用 Terminal），依次执行：
+本仓库通过 GitHub Actions 自动维护 `dist-plugin` 预构建分支——每次主分支更新都会自动构建并推送最新成品，**玩家无需装 `pnpm`、无需本地编译，Windows / macOS / Linux / 安卓 Termux 均只需执行两行命令**：
+
+### Windows（PowerShell / CMD）
+进入你的 SillyTavern 根目录（例如 `cd /d D:\SillyTavern`），依次执行：
 
 ```bash
-git clone https://github.com/sanmingyue/sanmingyue-narramem.git
-cd sanmingyue-narramem
-pnpm install
-pnpm build:all
+git clone -b dist-plugin --depth 1 https://github.com/sanmingyue/sanmingyue-narramem.git plugins/narramem
+node plugins/narramem/install.mjs
 ```
 
-> 看到最后输出 `built in ...s` 且无报错，即表示编译完成。
+### macOS / Linux / 安卓 Termux
+进入你的 SillyTavern 根目录（例如 `cd ~/SillyTavern`），依次执行：
 
-### 2. 一键安装到 SillyTavern
-把下面命令中的路径替换成你的 SillyTavern 根目录：
+```bash
+git clone -b dist-plugin --depth 1 https://github.com/sanmingyue/sanmingyue-narramem.git plugins/narramem
+node plugins/narramem/install.mjs
+```
 
-- **Windows（PowerShell / CMD）**：
-  ```bash
-  node scripts/install.mjs --st-dir "D:\SillyTavern"
-  ```
-- **macOS / Linux / Android Termux**：
-  ```bash
-  node scripts/install.mjs --st-dir "/path/to/SillyTavern"
-  ```
+> **说明**：
+> - 默认会直接启用叙忆作为默认首页；如果你只想作为平行插件安装、保留原版酒馆首页，在第二行末尾加 `--no-takeover` 即可（`node plugins/narramem/install.mjs --no-takeover`）。
+> - 安装脚本会自动完成 4 件事（全部带备份）：部署前端入口扩展 `narramem-launcher`、备份并开启 `config.yaml` 的 `enableServerPlugins: true`、记录 SHA-256 备份 `src/server-main.js`、写入可逆首页接管。
 
-> **说明**：默认命令会直接启用叙忆作为默认入口；如果你只想作为平行插件安装、暂时保留原版酒馆首页，在命令末尾加上 `--no-takeover` 即可。
-
-安装脚本会自动完成以下 4 件事（均有备份）：
-1. 把自包含后端插件复制到 `SillyTavern/plugins/narramem/`（含内置写卡 Skill 与默认封面）；
-2. 把轻量前端启动器复制到 `SillyTavern/public/scripts/extensions/third-party/narramem-launcher/`；
-3. 自动备份 `config.yaml` 至 `data/_narramem/patch-backups/`，并开启 `enableServerPlugins: true`；
-4. 备份原版 `src/server-main.js`（记录 SHA-256 校验值）并写入可逆入口接管。
-
-### 3. 强制重启 SillyTavern
-1. **彻底关闭正在运行的 SillyTavern 终端窗口**；
-2. 重新启动 SillyTavern（如运行 `Start.bat` 或 `node server.js`）；
+### 安装完最后一步：重启 SillyTavern
+1. **彻底关闭正在运行的 SillyTavern 终端窗口**（Termux 里按 `Ctrl + C` 停掉原进程）；
+2. 重新启动 SillyTavern（如 `Start.bat` 或 `node server.js`）；
 3. 浏览器打开酒馆地址（如 `http://127.0.0.1:8000`），即直接进入 **叙忆** 界面。
 
 ---
 
-## 三、首次启动后 30 秒快速配置
+## 三、后续如何更新（无需卸载重装）
 
-1. **检查 API 渠道**：点左下角 **「设置」→「API 渠道与模型分配」**
-   - 如果你之前在 SillyTavern 里配过连接配置（Connection Profiles），可以直接勾选复用；
-   - 也可以新增自定义 OpenAI 兼容接口（填好 Base URL、API Key、拉取模型），并可按需把「主写手」「后台叙忆」「写卡工坊」分别指派给不同模型。
-2. **选择预设**：点左侧 **「预设」**
-   - 开箱自带一份默认 Agent 预设；
-   - 列表里同时列出了你 SillyTavern `OpenAI Settings/` 里的全部已有预设，点选即可切换使用。
-3. **开始玩或导卡**：点左侧 **「角色卡」**
-   - 直接能看到酒馆原卡库里的角色卡，也可点右上角 **「导入 PNG 角色卡」** 或进 **「角色卡工坊」** 新建。
+作者推送新版本到 GitHub 后，GitHub Actions 会自动刷新 `dist-plugin` 分支。玩家后续更新**不需要卸载、不需要重装、不会覆盖任何存档/角色卡/预设**，支持 3 种方式任选其一：
+
+1. **方式 A：叙忆内置「一键更新」（最省心）**
+   - 叙忆每次打开会在后台静默检测新版本；有新版时左侧「设置」旁会出现 **「有更新」** 徽标；
+   - 进入 **「设置 → 版本与在线更新」**，点 **「一键更新」** 即可原地同步后端插件与前端界面，完成后**重启 SillyTavern** 即生效。
+2. **方式 B：SillyTavern 启动自动拉取（全自动）**
+   - 在酒馆根目录 `config.yaml` 中确认开启：
+     ```yaml
+     enableServerPlugins: true
+     enableServerPluginsAutoUpdate: true
+     ```
+   - 由于 `plugins/narramem` 是直接从 `dist-plugin` 分支克隆的，开启后每次重启酒馆会自动 `git pull` 拉取最新成品。
+3. **方式 C：手动终端拉取**
+   ```bash
+   cd "你的SillyTavern根目录/plugins/narramem"
+   git pull
+   ```
+   然后重启 SillyTavern 即可。
 
 ---
 
-## 四、后续如何更新
+## 四、首次启动后 30 秒快速配置
 
-```bash
-cd sanmingyue-narramem
-git pull
-pnpm install
-pnpm build:all
-node scripts/install.mjs --st-dir "你的SillyTavern根目录"
-```
-更新完同样**重启 SillyTavern** 生效。你的存档、世界书和预设覆盖都在 `data/<user>/narramem/` 下，更新不会覆盖任何个人数据。
+1. **检查 API 渠道**：点左下角 **「设置」→「API 连接」**
+   - 自动识别你在 SillyTavern 里配好的连接配置（Connection Profiles）；
+   - 也可以新增自定义 OpenAI 兼容接口（填好 Base URL、模型、API Key）。
+2. **选择预设**：点左侧 **「预设」**
+   - 开箱自带一份默认 Agent 预设；
+   - 列表里同时列出了你 SillyTavern `OpenAI Settings/` 里的全部已有预设，点选即可切换并逐条开关条目。
+3. **开始玩或导卡**：点左侧 **「角色卡」**
+   - 直接读取酒馆原卡库里的角色卡，也可点右上角 **「导入 PNG 角色卡」** 或进 **「角色卡工坊」** 新建。
 
 ---
 
@@ -97,22 +96,36 @@ node scripts/install.mjs --st-dir "你的SillyTavern根目录"
 - **临时切回原版酒馆**：点左下角 **「原版酒馆」**，或直接访问 `/classic`、`/?native=1`；在原版里点顶栏 **「叙忆」** 或扩展面板里的 **「进入叙忆界面」** 即可回来。
 - **仅关闭默认入口接管（保留插件与数据）**：
   ```bash
-  node scripts/restore.mjs --st-dir "你的SillyTavern根目录"
+  node plugins/narramem/restore.mjs
   ```
 - **彻底卸载叙忆并逐字节还原 SillyTavern**：
   ```bash
-  node scripts/uninstall.mjs --st-dir "你的SillyTavern根目录"
+  node plugins/narramem/uninstall.mjs
   ```
   卸载脚本会校验并逐字节还原 `src/server-main.js`，清理 `plugins/narramem` 与前端启动扩展，同时**默认完整保留你的所有存档与世界书（`data/<user>/narramem/`）**。执行后重启酒馆即可。
 
 ---
 
-## 六、常见问题排查
+## 六、开发者从源码构建（可选）
+
+仅二次开发或自行修改源码时需要（需 Node.js 20+ 与 pnpm 9+）：
+
+```bash
+git clone https://github.com/sanmingyue/sanmingyue-narramem.git
+cd sanmingyue-narramem
+pnpm install
+pnpm build:all
+node scripts/install.mjs --st-dir "/path/to/SillyTavern"
+```
+
+---
+
+## 七、常见问题排查
 
 | 现象 | 原因与解决办法 |
 |---|---|
-| 提示 `pnpm: command not found` | 先运行 `npm install -g pnpm`，重新打开终端后再执行。 |
-| 提示「不是有效的 SillyTavern 目录」 | 检查 `--st-dir` 是否指向了包含 `src/server-main.js` 的根目录，路径含空格请用英文双引号包起来。 |
-| 从酒馆「安装扩展」弹窗装完后提示未检测到后端插件 | 弹窗只装前端启动器，按本文「第二步」在终端执行 `install.mjs` 后重启酒馆即可。 |
-| 重启后打开 `/` 还是原版酒馆 | 确认安装了没有加 `--no-takeover`，且终端启动日志里已加载插件 `narramem`；也可以先访问 `/api/plugins/narramem/app/` 确认后端已启动。 |
-| 升级 SillyTavern 本体时 git 提示 `src/server-main.js` 有改动 | 升级 ST 前先跑一次 `node scripts/restore.mjs --st-dir "你的路径"` 还原原件，升级完 ST 再跑一次 `install.mjs` 即可。 |
+| 打开 `/api/plugins/narramem/app/` 显示 404 Not found | 旧的 SillyTavern 进程还没关闭重启；彻底关掉原终端/后台进程再重新启动即可。 |
+| 提示「不是有效的 SillyTavern 目录」 | 确认当前目录（或 `--st-dir`）包含 `src/server-main.js`，路径含空格请用英文双引号包起来。 |
+| 从酒馆「安装扩展」弹窗装完后提示未检测到后端插件 | 弹窗只装前端启动器，按本文「第二步」两行命令装上后端插件并重启酒馆即可。 |
+| 手机 Termux 装完后想在手机浏览器打开 | Termux 启动 `node server.js` 后，手机浏览器直接访问 `http://127.0.0.1:8000` 即可，叙忆已内置手机端适配。 |
+| 升级 SillyTavern 本体时 git 提示 `src/server-main.js` 有改动 | 升级 ST 前先跑一次 `node plugins/narramem/restore.mjs` 还原原件，升级完 ST 再跑一次 `node plugins/narramem/install.mjs` 即可。 |

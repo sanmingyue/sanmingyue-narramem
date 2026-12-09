@@ -1,0 +1,59 @@
+name: Publish Prebuilt Plugin (dist-plugin)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish-dist:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all packages & web UI
+        run: pnpm build:all
+
+      - name: Run automated tests & safety guard
+        run: |
+          pnpm test
+          pnpm guard
+
+      - name: Pack self-contained prebuilt plugin
+        run: node scripts/pack-dist.mjs --out /tmp/narramem-dist
+
+      - name: Publish to dist-plugin branch
+        env:
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          cd /tmp/narramem-dist
+          git init -b dist-plugin
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          FIRST_LINE=$(printf '%s' "${COMMIT_MSG:-auto build}" | head -n 1)
+          git commit -m "build(dist-plugin): ${FIRST_LINE} (${SHORT_SHA})"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git push --force origin dist-plugin
