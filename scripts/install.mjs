@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * 叙忆 (Narramem) 一键安装脚本（支持开启/关闭底层接管与 config.yaml 备份修改）
- * 用法：node scripts/install.mjs --st-dir "D:\path\to\SillyTavern" [--enable-takeover]
+ * 叙忆 (Narramem) 一键安装脚本（默认启用可逆底层接管，安装后重启 SillyTavern 即可直接使用）
+ * 用法：node scripts/install.mjs --st-dir "D:\path\to\SillyTavern" [--no-takeover]
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -14,9 +14,10 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 
 function parseArgs(argv) {
   let stDir = '';
-  let takeover = false;
+  let takeover = true;
   for (let i = 2; i < argv.length; i++) {
     if (argv[i] === '--st-dir' && argv[i + 1]) stDir = argv[++i];
+    else if (argv[i] === '--no-takeover') takeover = false;
     else if (argv[i] === '--enable-takeover') takeover = true;
   }
   return { stDir, takeover };
@@ -118,12 +119,17 @@ async function main() {
   // 3. 确保 config.yaml 打开 enableServerPlugins
   await ensureEnableServerPlugins(resolvedSt);
 
-  // 4. 可选立即启用单针底层接管
+  // 4. 默认启用单针底层接管（传 --no-takeover 可仅装平行插件）
   if (takeover) {
     const res = await enableTakeover(resolvedSt, path.join(resolvedSt, 'data'));
-    console.log('[narramem:install] 已启用单针底层接管：', JSON.stringify(res, null, 2));
+    console.log('[narramem:install] 已启用默认入口接管：', JSON.stringify(res, null, 2));
   }
-  console.log('[narramem:install] 安装完成，请重启 SillyTavern。');
+  console.log('');
+  console.log('================================================================');
+  console.log('[narramem:install] 安装完成！请立即重启 SillyTavern 以启用叙忆。');
+  console.log('  · 重启后打开酒馆即直接进入叙忆界面');
+  console.log('  · 随时可点左下角「原版酒馆」或访问 /classic 切回原版');
+  console.log('================================================================');
 }
 
 main().catch((err) => {

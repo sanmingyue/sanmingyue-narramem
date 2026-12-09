@@ -45,7 +45,10 @@
 
 ## 快速安装
 
-> 环境要求：Node.js 20+、pnpm 9+、SillyTavern v1.19+（完整图文步骤见 [安装教程](docs/INSTALL_GUIDE.md)）
+> 环境要求：Node.js 20+、pnpm 9+、SillyTavern v1.19+（完整步骤见 [安装教程](docs/INSTALL_GUIDE.md)）
+>
+> **为什么不能只在酒馆「安装扩展」弹窗里填链接？**
+> SillyTavern 的内置扩展安装器只能安装纯前端脚本，无法自动安装后端 `Server Plugin`（`plugins/` 目录）与修改 `config.yaml`。如果先把仓库地址贴进酒馆弹窗，也能正常装上前端启动器，但仍需运行下面命令装好后端并**强制重启酒馆**生效。
 
 ```bash
 git clone https://github.com/sanmingyue/sanmingyue-narramem.git
@@ -53,13 +56,11 @@ cd sanmingyue-narramem
 pnpm install
 pnpm build:all
 
-# 安装并启用默认入口（随时可通过 /classic 切回原版）
-node scripts/install.mjs --st-dir "/path/to/SillyTavern" --enable-takeover
-
-# 如仅想作为平行插件安装、不接管默认首页，去掉 --enable-takeover 即可
+# 一键安装（默认直接启用叙忆入口；如不想接管默认首页可加 --no-takeover）
+node scripts/install.mjs --st-dir "/path/to/SillyTavern"
 ```
 
-安装完成后重启 SillyTavern 即可使用。
+**安装完成后请立即重启 SillyTavern**，重启后打开酒馆即直接进入叙忆（原版随时可点左下角「原版酒馆」或访问 `/classic` 切回）。
 
 ### 关闭接管或卸载
 ```bash

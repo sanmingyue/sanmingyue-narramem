@@ -1,0 +1,10 @@
+{
+  "display_name": "叙忆 (Narramem)",
+  "loading_order": 1,
+  "requires": [],
+  "optional": [],
+  "js": "st-launcher/index.js",
+  "author": "三明月 (sanmingyue)",
+  "version": "0.1.0",
+  "homePage": "https://github.com/sanmingyue/sanmingyue-narramem"
+}

@@ -46,6 +46,8 @@ Narramem brings a standalone narrative-and-memory engine into SillyTavern as a s
 ## Quick Install
 
 > Requirements: Node.js 20+, pnpm 9+, SillyTavern v1.19+
+>
+> **Note on SillyTavern's built-in "Install Extension" Git URL dialog**: SillyTavern only installs frontend extensions from that dialog and does not install backend Server Plugins (`plugins/`). While pasting this repo URL there safely loads the frontend launcher, please run the installer below to deploy the backend Server Plugin, then **restart SillyTavern**.
 
 ```bash
 git clone https://github.com/sanmingyue/sanmingyue-narramem.git
@@ -53,11 +55,11 @@ cd sanmingyue-narramem
 pnpm install
 pnpm build:all
 
-# Install and enable default UI takeover (/classic remains available anytime)
-node scripts/install.mjs --st-dir "/path/to/SillyTavern" --enable-takeover
+# Install and enable Narramem as default entry (pass --no-takeover to keep classic homepage)
+node scripts/install.mjs --st-dir "/path/to/SillyTavern"
 ```
 
-Restart SillyTavern after installation.
+**Restart SillyTavern immediately after installation.** Classic SillyTavern remains accessible anytime via `/classic` or `/?native=1`.
 
 ### Disable Takeover or Uninstall
 ```bash
