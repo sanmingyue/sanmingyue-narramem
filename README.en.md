@@ -22,7 +22,7 @@
 **Narramem (叙忆)** is a self-contained dual-core plugin for **SillyTavern (v1.19+)** combining a Node Server Plugin, a lightweight SillyTavern launcher extension, and a dedicated Vue 3 workspace:
 
 - **Keep Your Existing SillyTavern Ecosystem**: Reuse SillyTavern's native API profiles, tokenizers, character PNG library, and your own `OpenAI Settings` presets without migration pain.
-- **Upgrade the Engine Underneath**: Replace fragile legacy scripts with concurrent background memory, structured single-tail variable status bars, isolated sandbox panels, and a plain-language Pseudo-IDE Card Studio.
+- **A Dedicated Narrative & Memory Runtime**: Provides concurrent background memory, declarative single-tail variable status bars, isolated sandbox panels, and a plain-language Pseudo-IDE Card Studio.
 - **100% Reversible & Non-Destructive**: Toggle takeover on/off with a single restart, switch back to classic SillyTavern anytime via `/classic` or `/?native=1`, and uninstall with byte-exact SHA-256 restoration of `src/server-main.js` while keeping all your saves and cards intact.
 
 ---
@@ -41,8 +41,8 @@
 - **Prompt Preview Inspector**: Inspect the exact assembled message stack and estimated token budget before sending a turn.
 
 ### 3. Structured Variable Trees & Single-Tail Status Bar
-- **Human-Readable `变量.md`**: Declare numbers, progress bars, enums, lists, records, and character rosters without writing regexes, MVU `<UpdateVariable>`, or EJS templates.
-- **Single-Tail Mounting**: Status bars mount **only at the bottom of the latest turn** (eliminating lag from dozens of duplicated status bars), collapsing neatly on mobile viewports.
+- **Declarative `变量.md` Schema**: Define numbers, progress bars, enums, lists, records, and character rosters in a concise readable format managed automatically by Narramem's background scribe and snapshot system.
+- **Single-Tail Mounting**: Status bars mount **only at the bottom of the latest turn** to keep long sessions lightweight and responsive, collapsing neatly on mobile viewports.
 - **Hardened Sandbox Panels**: Build interactive maps, inventories, gacha, dual-track audio, or mini-games via `状态栏.html / css / js` and the sandboxed `window.Narramem` / `window.酒馆` bridge (`<iframe sandbox="allow-scripts">` without `allow-same-origin`).
 
 ### 4. Pseudo-IDE Card Studio (Dual-Mode Agent + Plain-Language Authoring)

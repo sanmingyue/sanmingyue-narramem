@@ -2,7 +2,7 @@
 
 [简体中文教程](CARD_AUTHORING_GUIDE.md) · [Back to README](../README.en.md)
 
-> **Core Philosophy**: You do **not** need to memorize YAML syntax, write regexes, or wrestle with MVU/EJS scripts. Whether you use Narramem's built-in **Pseudo-IDE Card Studio** inside SillyTavern or export the built-in Skill to your favorite local AI IDE, you simply describe what you want in plain language—the agent reads the rules, creates/edits files, runs the auditor, and fixes errors to 0.
+> **Core Philosophy**: Whether you use Narramem's built-in **Pseudo-IDE Card Studio** inside SillyTavern or export the built-in Skill to your favorite local AI IDE, you simply describe your story ideas in plain language—the agent reads the Narramem rules, creates/edits files, configures variables or status bars, runs the auditor, and fixes errors to 0.
 
 ---
 
