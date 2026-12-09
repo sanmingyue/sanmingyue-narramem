@@ -4,7 +4,7 @@
 
 **为 SillyTavern 打造的可逆双核「叙事与记忆」引擎、酒馆式预设工作台与伪 IDE 写卡空间**
 
-[English Documentation](README.en.md) · [原创署名声明 (NOTICE)](NOTICE) · [许可协议 (LICENSE)](LICENSE)
+[English Documentation](README.en.md) · [完整写卡教程（伪 IDE & 本地 Skill）](docs/CARD_AUTHORING_GUIDE.md) · [原创署名声明 (NOTICE)](NOTICE) · [许可协议 (LICENSE)](LICENSE)
 
 </div>
 
@@ -55,6 +55,8 @@
 ### 5. 与原生 SillyTavern 角色卡库双向无损互通
 - **同步进原版卡库 + 金色「叙忆」标签**：新建或保存叙忆卡时，自动无损打包为带封面的标准 ST V2+V3 PNG 写入 `data/<user>/characters/叙忆_<卡名>.png`，并在 ST `settings.json` 注册金色 **`叙忆`** 标签——切回原版酒馆也能一眼认出。
 - **无损 PNG 分享与一键老卡转化**：导出 PNG 内嵌完整 `extensions.narramem` 多文件包，群友拖进 ST 卡库即可 100% 无损展开开玩；叙忆「角色卡」页同时直连原生 ST 卡库，传统老卡（含 MVU / EJS / 状态栏正则）点一下即可送进伪 IDE 转化，原 PNG 纹丝不动。
+- **多卡搜索分页与「正在玩的卡 → 下挂已有存档」**：内置精准 MRU 游玩账本（`play-activity.json`），玩了卡 1 再玩卡 2 自动按最近游玩顺序置顶，父子级直接展开每张卡已有的全部存档（支持置顶、重命名、二次确认删除）；角色卡页支持即时搜索、多维筛选、收藏、卡片/紧凑双视图与页码分页（`12/24/48` 每页 + 封面懒加载），轻松管理数百张卡。
+- **内置写卡 Skill 一键导出**：支持在角色卡页或工坊一键导出 `SKILL.md` 放入本地 IDE（Antigravity / Claude Code / Cursor / Codex），详见 [完整写卡教程](docs/CARD_AUTHORING_GUIDE.md)。
 
 ### 6. 典藏视觉与全端适配
 - **全站零 Emoji**：定制纯 SVG 线稿图标体系 + 墨夜 / 暖咖 / 纸白 / 跟随系统 4 套主题 + 精细字号/行高/栏宽调节。

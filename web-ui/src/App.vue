@@ -5,6 +5,12 @@ import heroTavernUrl from './assets/hero-tavern-vignette.webp';
 import { apiRequest, streamNdjson } from './api/client';
 import CardHost, { type PanelShortcutButton } from './components/CardHost.vue';
 import CardStudio from './components/CardStudio.vue';
+import CardsLibraryView, {
+  type ActiveCardGroup,
+  type SaveSummaryBrief,
+  type StLibraryCardItem,
+  type WorldSummaryItem,
+} from './components/CardsLibraryView.vue';
 import GenericStatusBar, { type GenericVarSchema } from './components/GenericStatusBar.vue';
 import LifecycleDrawer from './components/LifecycleDrawer.vue';
 import NmIcon from './components/NmIcon.vue';
@@ -33,44 +39,8 @@ interface KernelStatus {
   escapeRoutes: { classic: string; nativeQuery: string; parallelApp: string };
 }
 
-interface WorldSummary {
-  name: string;
-  cards: number;
-  openings: string[];
-  hasVars: boolean;
-  summary: string;
-  tags: string[];
-  stSynced?: boolean;
-  stFileName?: string;
-}
-
-interface StLibraryCardItem {
-  fileName: string;
-  name: string;
-  summary: string;
-  kind: 'narramem' | 'st_legacy';
-  worldName?: string;
-  hasLosslessBundle: boolean;
-  alreadyInWorlds: boolean;
-  avatarUrl: string;
-  tags: string[];
-  legacyFeatures?: {
-    hasMvu: boolean;
-    hasEjs: boolean;
-    hasRegexScripts: boolean;
-    hasTavernHelperScripts: boolean;
-  };
-}
-
-interface SaveItem {
-  saveId: string;
-  worldBook: string;
-  userRole: string;
-  lastTurn?: number;
-  turns?: number;
-  location?: string;
-  updatedAt: string;
-}
+type WorldSummary = WorldSummaryItem;
+type SaveItem = SaveSummaryBrief;
 
 interface TurnItem {
   turn: number;
@@ -120,6 +90,12 @@ const kernel = ref<KernelStatus | null>(null);
 const worlds = ref<WorldSummary[]>([]);
 const stLibraryCards = ref<StLibraryCardItem[]>([]);
 const saves = ref<SaveItem[]>([]);
+const activeCards = ref<ActiveCardGroup[]>([]);
+const saveViewMode = ref<'grouped' | 'recent'>('grouped');
+const collapsedCardGroups = ref<Record<string, boolean>>({});
+const saveListLimit = ref(20);
+const renamingSaveId = ref('');
+const renameDraft = ref('');
 const stPresets = ref<PresetSummaryItem[]>([]);
 const engineInfo = ref<any>(null);
 
@@ -212,10 +188,42 @@ const filteredSaves = computed(() => {
   return saves.value.filter(
     (s) =>
       s.saveId.toLowerCase().includes(q) ||
+      (s.displayName || '').toLowerCase().includes(q) ||
       s.worldBook.toLowerCase().includes(q) ||
       s.userRole.toLowerCase().includes(q),
   );
 });
+
+const filteredActiveCards = computed(() => {
+  const q = saveSearch.value.trim().toLowerCase();
+  if (!q) return activeCards.value;
+  return activeCards.value
+    .map((grp) => {
+      if (grp.worldName.toLowerCase().includes(q)) return grp;
+      const matched = grp.saves.filter(
+        (s) =>
+          s.saveId.toLowerCase().includes(q) ||
+          (s.displayName || '').toLowerCase().includes(q) ||
+          s.userRole.toLowerCase().includes(q),
+      );
+      return matched.length > 0 ? { ...grp, saves: matched } : null;
+    })
+    .filter((x): x is ActiveCardGroup => Boolean(x));
+});
+
+function formatRelativeTime(iso?: string): string {
+  if (!iso) return '';
+  const diff = Date.now() - new Date(iso).getTime();
+  if (Number.isNaN(diff) || diff < 0) return '刚刚';
+  const min = Math.floor(diff / 60000);
+  if (min < 1) return '刚刚';
+  if (min < 60) return `${min} 分钟前`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr} 小时前`;
+  const day = Math.floor(hr / 24);
+  if (day < 30) return `${day} 天前`;
+  return iso.slice(0, 10);
+}
 
 const selectedPresetObj = computed(() => stPresets.value.find((p) => p.name === selectedStPreset.value) || null);
 const activeConflictCount = computed(() => {
@@ -408,6 +416,7 @@ async function refreshAll(autoOpenFirst = true) {
     worlds.value = w.worlds || [];
     stLibraryCards.value = w.stLibraryCards || [];
     saves.value = s.saves || [];
+    activeCards.value = s.activeCards || w.activeCards || [];
     stPresets.value = p.presets || [];
     engineInfo.value = e;
     if (n?.config) {
@@ -437,14 +446,15 @@ function onSelectPreset(name: string) {
   localStorage.setItem('nm_selected_preset', name);
 }
 
-async function openSave(saveId: string) {
+async function openSave(saveId: string, touch = true) {
   currentSaveId.value = saveId;
+  nav.value = 'play';
   cardFaces.value = [];
   panelButtonsMap.value = {};
   varSchema.value = null;
   const sid = encodeURIComponent(saveId);
   const [data, facesRes] = await Promise.all([
-    apiRequest<any>(`/saves/${sid}/turns`),
+    apiRequest<any>(`/saves/${sid}/turns${touch ? '?touch=1' : ''}`),
     apiRequest<any>(`/saves/${sid}/card-faces`).catch(() => ({ panels: [] })),
   ]);
   saveConfig.value = data.config;
@@ -459,8 +469,70 @@ async function openSave(saveId: string) {
   if (!lensHerChar.value && presentNpcNames.value.length > 0) {
     lensHerChar.value = presentNpcNames.value[0]!;
   }
+  if (touch) {
+    // 静默刷新精准 MRU 排序，让刚切入的卡/存档立刻排到最前
+    apiRequest<any>('/saves')
+      .then((s) => {
+        saves.value = s.saves || [];
+        activeCards.value = s.activeCards || [];
+      })
+      .catch(() => {});
+  }
   await drawerRef.value?.reload?.();
   await scrollToBottom();
+}
+
+async function toggleSavePin(s: SaveItem) {
+  await apiRequest(`/saves/${encodeURIComponent(s.saveId)}`, {
+    method: 'PATCH',
+    body: { pinned: !s.pinned },
+  });
+  await refreshAll(false);
+  showToast(s.pinned ? '已取消置顶' : '已置顶该存档', 'info');
+}
+
+function startRenameSave(s: SaveItem) {
+  renamingSaveId.value = s.saveId;
+  renameDraft.value = s.displayName || s.saveId;
+}
+
+async function commitRenameSave(saveId: string) {
+  const name = renameDraft.value.trim();
+  renamingSaveId.value = '';
+  if (!name) return;
+  await apiRequest(`/saves/${encodeURIComponent(saveId)}`, {
+    method: 'PATCH',
+    body: { displayName: name },
+  });
+  await refreshAll(false);
+  showToast('已更新存档名称', 'success');
+}
+
+async function deleteSave(saveId: string) {
+  await apiRequest(`/saves/${encodeURIComponent(saveId)}`, { method: 'DELETE' });
+  if (currentSaveId.value === saveId) {
+    currentSaveId.value = '';
+    saveConfig.value = null;
+    turns.value = [];
+  }
+  await refreshAll(false);
+  showToast('已删除该存档', 'info');
+}
+
+async function toggleWorldFavorite(payload: { worldName: string; favorite: boolean }) {
+  await apiRequest(`/worlds/${encodeURIComponent(payload.worldName)}/meta`, {
+    method: 'PATCH',
+    body: { favorite: payload.favorite },
+  });
+  await refreshAll(false);
+  showToast(payload.favorite ? `已收藏「${payload.worldName}」` : `已取消收藏「${payload.worldName}」`, 'info');
+}
+
+function openNewGameForWorld(worldName: string) {
+  newWorld.value = worldName;
+  newOpening.value = worlds.value.find((x) => x.name === worldName)?.openings?.[0] || '';
+  showNewGameModal.value = true;
+  nav.value = 'play';
 }
 
 function leaveSaveOnMobile() {
@@ -904,51 +976,166 @@ onBeforeUnmount(() => {
         </button>
       </nav>
 
-      <!-- 对话列表 -->
+      <!-- 对话列表（默认父子级：正在玩的卡 → 下挂已有存档，按精准 MRU 记忆顺序排序） -->
       <div v-if="nav === 'play'" data-testid="saves-sidebar" class="flex-1 min-h-0 flex flex-col gap-2 pt-1">
         <div class="flex items-center justify-between px-1">
-          <span class="text-[11px] font-medium tracking-wide" style="color: var(--fg-muted)">对话记录 ({{ saves.length }})</span>
+          <span class="text-[11px] font-medium tracking-wide" style="color: var(--fg-muted)">正在玩 ({{ activeCards.length }} 卡 · {{ saves.length }} 档)</span>
           <button
             data-testid="btn-new-game"
-            class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer"
+            class="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold cursor-pointer"
             style="background: var(--accent); color: var(--accent-ink)"
             @click="showNewGameModal = true"
           >
-            <NmIcon name="plus" :size="12" />
+            <NmIcon name="plus" :size="11" />
             <span>新对话</span>
           </button>
         </div>
 
-        <div class="relative">
-          <span class="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" style="color: var(--fg-muted)">
-            <NmIcon name="search" :size="13" />
-          </span>
-          <input
-            v-model="saveSearch"
-            placeholder="搜索存档、角色卡…"
-            class="w-full nm-soft border rounded-lg pl-8 pr-2.5 py-1.5 text-xs focus:outline-none"
-          />
+        <div class="flex items-center gap-1">
+          <div class="relative flex-1 min-w-0">
+            <span class="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" style="color: var(--fg-muted)">
+              <NmIcon name="search" :size="12" />
+            </span>
+            <input
+              v-model="saveSearch"
+              placeholder="搜卡名或存档…"
+              class="w-full nm-soft border rounded-lg pl-7 pr-2 py-1 text-xs focus:outline-none"
+            />
+          </div>
+          <div class="inline-flex p-0.5 rounded-lg border shrink-0 text-[10.5px]" style="background: var(--bg-soft); border-color: var(--border)">
+            <button
+              data-testid="saves-mode-grouped"
+              class="px-1.5 py-0.5 rounded cursor-pointer"
+              :style="saveViewMode === 'grouped' ? 'background: var(--accent-soft); color: var(--accent); font-weight: 600' : 'color: var(--fg-muted)'"
+              @click="saveViewMode = 'grouped'"
+            >
+              按卡
+            </button>
+            <button
+              data-testid="saves-mode-recent"
+              class="px-1.5 py-0.5 rounded cursor-pointer"
+              :style="saveViewMode === 'recent' ? 'background: var(--accent-soft); color: var(--accent); font-weight: 600' : 'color: var(--fg-muted)'"
+              @click="saveViewMode = 'recent'"
+            >
+              时间
+            </button>
+          </div>
         </div>
 
-        <div class="flex-1 overflow-y-auto space-y-1.5 pr-0.5">
+        <!-- 视图 A：按正在玩的卡父子分组（MRU 顺序：刚玩的卡浮在最前，下挂该卡已有存档） -->
+        <div v-if="saveViewMode === 'grouped'" class="flex-1 overflow-y-auto space-y-2 pr-0.5">
+          <div v-if="filteredActiveCards.length === 0" class="text-xs py-6 text-center" style="color: var(--fg-muted)">
+            暂无正在玩的卡
+          </div>
+          <div
+            v-for="grp in filteredActiveCards"
+            :key="grp.worldName"
+            :data-testid="`sidebar-card-group-${grp.worldName}`"
+            class="nm-soft border rounded-xl overflow-hidden"
+            style="border-color: var(--border)"
+          >
+            <!-- 父级卡头 -->
+            <div class="px-2.5 py-2 flex items-center justify-between gap-1 bg-white/[0.02]">
+              <button
+                class="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
+                @click="collapsedCardGroups[grp.worldName] = !collapsedCardGroups[grp.worldName]"
+              >
+                <NmIcon :name="collapsedCardGroups[grp.worldName] ? 'chevron-right' : 'chevron-down'" :size="12" style="color: var(--fg-muted)" />
+                <span class="text-xs font-semibold truncate" style="color: var(--fg-strong)">{{ grp.worldName }}</span>
+                <span class="text-[10px] opacity-60 shrink-0">({{ grp.saves.length }})</span>
+              </button>
+              <button
+                class="p-1 rounded hover:bg-white/[0.06] cursor-pointer shrink-0"
+                style="color: var(--accent)"
+                :title="`给「${grp.worldName}」开一个新存档`"
+                @click.stop="openNewGameForWorld(grp.worldName)"
+              >
+                <NmIcon name="plus" :size="11" />
+              </button>
+            </div>
+
+            <!-- 子级：该卡已有存档列表 -->
+            <div v-if="!collapsedCardGroups[grp.worldName]" class="px-1.5 pb-1.5 space-y-1 border-t pt-1" style="border-color: var(--border)">
+              <div
+                v-for="s in grp.saves"
+                :key="s.saveId"
+                :class="['nm-save-item group rounded-lg border px-2 py-1.5 transition', currentSaveId === s.saveId ? 'active' : '']"
+                :style="currentSaveId === s.saveId ? '' : 'border-color: transparent'"
+              >
+                <div v-if="renamingSaveId === s.saveId" class="flex items-center gap-1">
+                  <input
+                    v-model="renameDraft"
+                    class="flex-1 min-w-0 nm-surface border rounded px-1.5 py-0.5 text-[11px]"
+                    @keydown.enter="commitRenameSave(s.saveId)"
+                    @keydown.esc="renamingSaveId = ''"
+                  />
+                  <button class="text-[10px] px-1.5 py-0.5 rounded cursor-pointer" style="background: var(--accent); color: var(--accent-ink)" @click="commitRenameSave(s.saveId)">存</button>
+                </div>
+                <template v-else>
+                  <div class="flex items-center justify-between gap-1 cursor-pointer" @click="openSave(s.saveId, true)">
+                    <span class="inline-flex items-center gap-1 text-[12px] font-medium truncate" style="color: var(--fg-strong)">
+                      <NmIcon v-if="s.pinned" name="star" :size="10" style="color: var(--accent)" />
+                      <span class="truncate">{{ s.displayName || s.saveId }}</span>
+                    </span>
+                    <span class="text-[10px] shrink-0" style="color: var(--accent)">
+                      {{ formatTurnLabel(s.lastTurn ?? s.turns ?? 0) }}
+                    </span>
+                  </div>
+                  <div class="flex items-center justify-between gap-1 mt-0.5 text-[10px]" style="color: var(--fg-muted)">
+                    <span class="truncate cursor-pointer" @click="openSave(s.saveId, true)">
+                      {{ s.userRole }} · {{ formatRelativeTime(s.lastPlayedAt || s.updatedAt) }}
+                    </span>
+                    <div class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition shrink-0">
+                      <button class="p-0.5 rounded hover:bg-white/10 cursor-pointer" :title="s.pinned ? '取消置顶' : '置顶'" @click.stop="toggleSavePin(s)">
+                        <NmIcon name="star" :size="10" :style="s.pinned ? 'color: var(--accent)' : ''" />
+                      </button>
+                      <button class="p-0.5 rounded hover:bg-white/10 cursor-pointer" title="重命名存档" @click.stop="startRenameSave(s)">
+                        <NmIcon name="edit" :size="10" />
+                      </button>
+                      <NmPopconfirm title="删除这个存档？" desc="删除后该存档的对话记录与记忆快照将无法恢复。" confirm-text="确认删除" danger @confirm="deleteSave(s.saveId)">
+                        <button class="p-0.5 rounded hover:bg-white/10 cursor-pointer" style="color: var(--danger)" title="删除存档" @click.stop>
+                          <NmIcon name="trash" :size="10" />
+                        </button>
+                      </NmPopconfirm>
+                    </div>
+                  </div>
+                </template>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 视图 B：按最近游玩时间线（超出 20 条按需加载更多） -->
+        <div v-else class="flex-1 overflow-y-auto space-y-1.5 pr-0.5">
           <div v-if="filteredSaves.length === 0" class="text-xs py-6 text-center" style="color: var(--fg-muted)">
             暂无对话记录
           </div>
           <button
-            v-for="s in filteredSaves"
+            v-for="s in filteredSaves.slice(0, saveListLimit)"
             :key="s.saveId"
-            :class="['nm-save-item w-full text-left px-3 py-2.5 rounded-xl border cursor-pointer', currentSaveId === s.saveId ? 'active' : 'nm-soft']"
-            @click="openSave(s.saveId)"
+            :class="['nm-save-item w-full text-left px-3 py-2 rounded-xl border cursor-pointer', currentSaveId === s.saveId ? 'active' : 'nm-soft']"
+            @click="openSave(s.saveId, true)"
           >
             <div class="flex items-center justify-between gap-2">
-              <span class="text-[13px] font-medium truncate" style="color: var(--fg-strong)">{{ s.saveId }}</span>
+              <span class="inline-flex items-center gap-1 text-[12.5px] font-medium truncate" style="color: var(--fg-strong)">
+                <NmIcon v-if="s.pinned" name="star" :size="10" style="color: var(--accent)" />
+                <span class="truncate">{{ s.displayName || s.saveId }}</span>
+              </span>
               <span class="text-[10.5px] shrink-0" style="color: var(--accent)">
                 {{ formatTurnLabel(s.lastTurn ?? s.turns ?? 0) }}
               </span>
             </div>
-            <div class="text-[11px] mt-0.5 truncate" style="color: var(--fg-muted)">
-              {{ s.worldBook }} · {{ s.userRole }}
+            <div class="text-[10.5px] mt-0.5 truncate" style="color: var(--fg-muted)">
+              {{ s.worldBook }} · {{ s.userRole }} · {{ formatRelativeTime(s.lastPlayedAt || s.updatedAt) }}
             </div>
+          </button>
+          <button
+            v-if="filteredSaves.length > saveListLimit"
+            class="w-full py-1.5 text-[11px] rounded-lg border nm-soft cursor-pointer"
+            style="color: var(--fg-muted)"
+            @click="saveListLimit += 20"
+          >
+            加载更多存档（剩余 {{ filteredSaves.length - saveListLimit }} 个）
           </button>
         </div>
       </div>
@@ -1584,164 +1771,20 @@ onBeforeUnmount(() => {
         </template>
       </div>
 
-      <!-- ==================== 视图 2：角色卡画廊（2K/1080p 宽屏三列自适应） ==================== -->
-      <main v-else-if="nav === 'cards'" class="flex-1 overflow-y-auto p-4 sm:p-7 pb-24 lg:pb-10 nm-safe-top nm-reading-stage">
-        <div class="max-w-7xl mx-auto space-y-5">
-          <div class="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h1 class="text-lg font-bold tracking-wide" style="color: var(--fg-strong); font-family: var(--font-prose)">角色卡</h1>
-              <p class="text-xs mt-0.5" style="color: var(--fg-muted)">支持直接导入旧酒馆 PNG 角色卡；纯文字卡导入即玩，含脚本/状态栏老卡可在工坊一键转写</p>
-            </div>
-            <div class="flex gap-2">
-              <label
-                class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold cursor-pointer"
-                style="background: var(--accent); color: var(--accent-ink)"
-              >
-                <NmIcon name="upload" :size="13" />
-                <span>导入 PNG 角色卡</span>
-                <input type="file" accept="image/png" class="hidden" @change="onUploadStPng" />
-              </label>
-              <button
-                class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs border cursor-pointer nm-surface"
-                @click="openStudioPage()"
-              >
-                <NmIcon name="feather" :size="13" />
-                <span>打开角色卡工坊</span>
-              </button>
-            </div>
-          </div>
-
-          <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            <article v-for="w in worlds" :key="w.name" class="nm-surface border rounded-2xl overflow-hidden flex flex-col">
-              <div class="nm-card-banner relative px-4 py-3.5 border-b" style="border-color: var(--border)">
-                <div class="absolute inset-0 bg-gradient-to-r from-black/75 via-black/55 to-black/75"></div>
-                <div class="relative flex items-center justify-between gap-2">
-                  <div class="font-semibold text-base truncate text-[#f7f4ec]" style="font-family: var(--font-prose)">
-                    {{ w.name }}
-                  </div>
-                  <div class="flex items-center gap-1 shrink-0">
-                    <span class="text-[10px] px-2 py-0.5 rounded-full bg-[#d4a054]/20 text-[#f2c97d] border border-[#d4a054]/45">
-                      叙忆原生
-                    </span>
-                    <span class="text-[10px] px-2 py-0.5 rounded-full bg-black/55 text-[#d4a054] border border-[#d4a054]/30">
-                      {{ w.cards }} 条
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              <div class="p-4 flex-1 flex flex-col gap-3">
-                <p class="text-xs leading-relaxed line-clamp-2 flex-1" style="color: var(--fg-muted)">
-                  {{ w.summary || '叙忆原生结构角色卡与世界书' }}
-                </p>
-                <div class="flex flex-wrap gap-1.5 text-[11px]">
-                  <span v-if="w.stSynced" class="px-2 py-0.5 rounded-md border" style="border-color: var(--ok); color: var(--ok)">已同步酒馆卡库</span>
-                  <span v-if="w.hasVars" class="px-2 py-0.5 rounded-md" style="background: var(--accent-soft); color: var(--accent)">含单尾状态栏</span>
-                  <span class="px-2 py-0.5 rounded-md nm-soft">{{ w.openings.length }} 个开场白</span>
-                </div>
-                <div class="flex flex-wrap gap-1.5 pt-1">
-                  <button
-                    class="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
-                    style="background: var(--accent); color: var(--accent-ink)"
-                    @click="newWorld = w.name; newOpening = w.openings[0] || ''; showNewGameModal = true; nav = 'play'"
-                  >
-                    <NmIcon name="play" :size="12" />
-                    <span>开始对话</span>
-                  </button>
-                  <button
-                    class="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs border cursor-pointer"
-                    style="border-color: var(--border)"
-                    @click="openStudioPage(w.name)"
-                  >
-                    <NmIcon name="feather" :size="12" />
-                    <span>工坊编辑</span>
-                  </button>
-                  <button
-                    v-if="!w.stSynced"
-                    class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs border cursor-pointer"
-                    style="border-color: var(--border); color: var(--fg-muted)"
-                    title="写入酒馆原生角色卡目录并打金色「叙忆」标签"
-                    @click="syncWorldCardToSt(w.name)"
-                  >
-                    <NmIcon name="sparkles" :size="11" />
-                    <span>同步酒馆</span>
-                  </button>
-                  <a
-                    :href="`/api/plugins/narramem/studio/worlds/${encodeURIComponent(w.name)}/export-png`"
-                    class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs border"
-                    style="border-color: var(--border); color: var(--fg-muted)"
-                    title="导出无损 PNG 角色卡分享给他人"
-                    download
-                  >
-                    <NmIcon name="download" :size="11" />
-                    <span>导出 PNG</span>
-                  </a>
-                </div>
-              </div>
-            </article>
-          </div>
-
-          <!-- 原生 SillyTavern 角色卡库直连区块（免翻文件夹，一键转化老卡或无损展开分享卡） -->
-          <section
-            v-if="stLibraryCards.filter((c) => c.kind === 'st_legacy' || !c.alreadyInWorlds).length > 0"
-            data-testid="st-library-section"
-            class="space-y-3 pt-4 border-t"
-            style="border-color: var(--border)"
-          >
-            <div>
-              <h2 class="text-sm font-bold" style="color: var(--fg-strong); font-family: var(--font-prose)">
-                酒馆原卡库直连
-              </h2>
-              <p class="text-xs mt-0.5" style="color: var(--fg-muted)">
-                直接读取 SillyTavern 角色卡库中的 PNG：带叙忆标记的分享卡可无损展开即玩，传统老卡可一键送入伪 IDE 转化（原 PNG 纹丝不动）
-              </p>
-            </div>
-            <div class="grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 gap-3.5">
-              <article
-                v-for="c in stLibraryCards.filter((x) => x.kind === 'st_legacy' || !x.alreadyInWorlds)"
-                :key="c.fileName"
-                class="nm-surface border rounded-2xl p-3.5 flex gap-3 items-start"
-              >
-                <img
-                  :src="c.avatarUrl"
-                  :alt="c.name"
-                  class="w-14 h-20 rounded-xl object-cover shrink-0 border"
-                  style="border-color: var(--border)"
-                />
-                <div class="min-w-0 flex-1 space-y-1.5">
-                  <div class="flex items-center justify-between gap-1.5">
-                    <div class="font-semibold text-sm truncate" style="color: var(--fg-strong)">{{ c.name }}</div>
-                    <span
-                      class="text-[10px] px-1.5 py-0.5 rounded-full border shrink-0"
-                      :style="c.kind === 'narramem' ? 'border-color: var(--accent-line); color: var(--accent); background: var(--accent-soft)' : 'border-color: var(--border); color: var(--fg-muted)'"
-                    >
-                      {{ c.kind === 'narramem' ? '叙忆分享卡' : '传统酒馆卡' }}
-                    </span>
-                  </div>
-                  <p class="text-[11px] line-clamp-2 leading-relaxed" style="color: var(--fg-muted)">
-                    {{ c.summary || c.fileName }}
-                  </p>
-                  <div v-if="c.legacyFeatures" class="flex flex-wrap gap-1 text-[10px]">
-                    <span v-if="c.legacyFeatures.hasMvu" class="px-1.5 py-0.5 rounded nm-soft">含 MVU 变量</span>
-                    <span v-if="c.legacyFeatures.hasEjs" class="px-1.5 py-0.5 rounded nm-soft">含 EJS 脚本</span>
-                    <span v-if="c.legacyFeatures.hasRegexScripts" class="px-1.5 py-0.5 rounded nm-soft">含正则</span>
-                  </div>
-                  <div class="pt-1">
-                    <button
-                      class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium border cursor-pointer"
-                      :style="c.kind === 'narramem' ? 'background: var(--accent); color: var(--accent-ink); border-color: var(--accent)' : 'border-color: var(--accent-line); color: var(--accent)'"
-                      @click="importFromStLibrary(c)"
-                    >
-                      <NmIcon :name="c.kind === 'narramem' ? 'play' : 'feather'" :size="11" />
-                      <span>{{ c.kind === 'narramem' ? '无损展开并开玩' : '送进工坊转叙忆卡' }}</span>
-                    </button>
-                  </div>
-                </div>
-              </article>
-            </div>
-          </section>
-        </div>
-      </main>
+      <!-- ==================== 视图 2：多卡搜索/筛选/分页 + 父子级「正在玩的卡」 ==================== -->
+      <CardsLibraryView
+        v-else-if="nav === 'cards'"
+        :worlds="worlds"
+        :st-library-cards="stLibraryCards"
+        :active-cards="activeCards"
+        @start-new-game="openNewGameForWorld"
+        @resume-save="openSave($event, true)"
+        @open-studio="openStudioPage($event || '')"
+        @sync-st="syncWorldCardToSt"
+        @import-st-card="importFromStLibrary"
+        @upload-png="onUploadStPng"
+        @toggle-favorite="toggleWorldFavorite"
+      />
 
       <!-- ==================== 视图 3：酒馆式「预设」独立管理页 ==================== -->
       <PresetManager

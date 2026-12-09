@@ -1,8 +1,10 @@
+import fs from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Router, Request, Response } from 'express';
 import { normalizeVars, parseVarDecl } from '@narramem/vars-core';
 import { getUserNarramemRoot, sanitizeSegment, type StRequestLike } from '../kernel/paths.js';
-import { ensureDir, writeJsonAtomic } from '../kernel/storage-adapter.js';
+import { ensureDir, exists, writeJsonAtomic } from '../kernel/storage-adapter.js';
 import { auditWorldCard, checkCardFile } from './card-auditor.js';
 import {
   archiveAndClearStudioChat,
@@ -412,6 +414,32 @@ export function registerStudioRoutes(router: Router, opts: { dataRoot?: string }
       res.setHeader('Content-Type', 'image/png');
       res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(worldName)}.png"`);
       res.send(png);
+    } catch (err: any) {
+      res.status(500).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  // 8. 一键导出本地 IDE 写卡 Skill（SKILL.md），玩家放进 Antigravity / Claude Code / Cursor / Codex 即可本地写卡
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  router.get('/studio/export-skill', async (_req: Request, res: Response) => {
+    try {
+      const candidates = [
+        path.resolve(moduleDir, '../../skill/narramem-card-authoring/SKILL.md'),
+        path.resolve(moduleDir, '../../../skill/narramem-card-authoring/SKILL.md'),
+      ];
+      let content = '';
+      for (const c of candidates) {
+        if (await exists(c)) {
+          content = await fs.readFile(c, 'utf8');
+          break;
+        }
+      }
+      if (!content) {
+        content = BUILTIN_GUIDES.map((g) => `# ${g.title}\n\n${g.content}`).join('\n\n---\n\n');
+      }
+      res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="narramem-card-authoring-SKILL.md"');
+      res.send(content);
     } catch (err: any) {
       res.status(500).json({ ok: false, message: err?.message || String(err) });
     }

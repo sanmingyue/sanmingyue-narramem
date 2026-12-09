@@ -4,7 +4,7 @@
 
 **A Reversible Dual-Core Narrative & Memory Engine, SillyTavern-Style Preset Workbench, and Pseudo-IDE Card Studio for SillyTavern**
 
-[简体中文文档](README.md) · [Original Authorship Notice](NOTICE) · [License](LICENSE)
+[简体中文文档](README.md) · [Card Authoring Guide (Pseudo-IDE & Local Skill)](docs/CARD_AUTHORING_GUIDE.en.md) · [Original Authorship Notice](NOTICE) · [License](LICENSE)
 
 </div>
 
@@ -55,6 +55,8 @@
 ### 5. Lossless Two-Way SillyTavern Character Library Sync
 - **Native ST Library Visibility + Gold `叙忆` Tag**: Saving a Narramem card automatically packages a standard ST V2+V3 PNG (with cover art and lossless `extensions.narramem` bundle) into `data/<user>/characters/叙忆_<CardName>.png` and registers a gold **`叙忆`** tag in ST's `settings.json`.
 - **Lossless PNG Sharing & 1-Click Legacy Conversion**: Exported PNGs restore 100% losslessly when dropped into any Narramem-enabled SillyTavern. Narramem's **Cards** view also reads your native ST character library directly—click any legacy ST card (including MVU / EJS / status-bar regex cards) to unpack it straight into the Pseudo-IDE for conversion without altering the original PNG.
+- **Large-Library Search, Pagination & Parent-Child Active Saves**: A dedicated MRU ledger (`play-activity.json`) keeps your most recently played cards on top (playing Card 1 then Card 2 floats Card 2 above Card 1) with existing saves listed right underneath each active card (pin, rename, confirmed delete). The Cards view supports instant search, multi-facet filters, favorites, grid/compact density, and clean page-number pagination (`12/24/48` per page + lazy-loaded covers) built for hundreds of cards.
+- **1-Click Local IDE Skill Export**: Export the built-in `SKILL.md` directly from the UI to author cards in Antigravity, Claude Code, Cursor, or Codex—see the [Card Authoring Guide](docs/CARD_AUTHORING_GUIDE.en.md).
 
 ### 6. Clean Visual Craft & Responsive Multi-Device Support
 - **Zero-Emoji UI**: Bespoke SVG icon set, 4 themes (Ink / Warm / Paper / Auto), and adjustable typography.

@@ -109,6 +109,10 @@ async function main() {
   if (await exists(assetsSrc)) {
     await copyDir(assetsSrc, path.join(pluginDst, 'assets'));
   }
+  const skillSrc = path.join(REPO_ROOT, 'skill');
+  if (await exists(skillSrc)) {
+    await copyDir(skillSrc, path.join(pluginDst, 'skill'));
+  }
   console.log(`[narramem:install] 已安装自包含后端插件 → ${pluginDst}`);
 
   // 3. 确保 config.yaml 打开 enableServerPlugins

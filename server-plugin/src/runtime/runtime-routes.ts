@@ -16,6 +16,13 @@ import { getUserHandle, getUserNarramemRoot, sanitizeSegment, type StRequestLike
 import { exists, readJsonSafe, readTextSafe, writeAtomic, writeJsonAtomic } from '../kernel/storage-adapter.js';
 import { bootstrapSave, listWorlds, readCardMeta, readSaveConfig, scanWorldCardFiles } from '../world/world-service.js';
 import { importPngBufferSmart, listStLibraryCards, stLibraryPngFileName } from '../studio/st-library-sync.js';
+import {
+  readPlayActivity,
+  removeSaveActivity,
+  touchSaveActivity,
+  updateSaveActivityMeta,
+  updateWorldActivityMeta,
+} from './play-activity.js';
 import { readPresentNames, readSceneMeta } from './scribe-lander.js';
 import {
   eraseTurn,
@@ -70,26 +77,149 @@ export function registerRuntimeRoutes(
   orchestrator: TurnOrchestrator,
   opts: { dataRoot?: string } = {},
 ): void {
-  // 1. 统一角色卡库：叙忆原生世界书 + 原生 SillyTavern 角色卡库（清晰区分叙忆原生 vs 酒馆原卡）
+  async function collectSavesWithActivity(root: string) {
+    const savesRoot = path.join(root, 'saves');
+    const activity = await readPlayActivity(root);
+    const saves: Array<{
+      saveId: string;
+      displayName: string;
+      worldBook: string;
+      userRole: string;
+      turns: number;
+      day: number;
+      location: string;
+      time: string;
+      present: string[];
+      updatedAt: string;
+      lastPlayedAt: string;
+      lastPreview: string;
+      pinned: boolean;
+    }> = [];
+
+    if (await exists(savesRoot)) {
+      const entries = await fs.readdir(savesRoot, { withFileTypes: true });
+      for (const e of entries) {
+        if (!e.isDirectory() || e.name.startsWith('.')) continue;
+        const saveDir = path.join(savesRoot, e.name);
+        const cfg = await readSaveConfig(saveDir);
+        const turns = await listTurnNumbers(saveDir);
+        const sceneMeta = await readSceneMeta(saveDir);
+        const present = await readPresentNames(saveDir);
+        const stat = await fs.stat(saveDir);
+        const act = activity.saves[e.name];
+        const lastPlayedAt = act?.lastPlayedAt || stat.mtime.toISOString();
+        saves.push({
+          saveId: e.name,
+          displayName: act?.displayName || e.name,
+          worldBook: cfg.worldBook,
+          userRole: cfg.userRole,
+          turns: turns.length > 0 ? Math.max(...turns) : 0,
+          day: sceneMeta.day || 1,
+          location: sceneMeta.location || '',
+          time: sceneMeta.time || '',
+          present,
+          updatedAt: lastPlayedAt,
+          lastPlayedAt,
+          lastPreview: act?.lastPreview || '',
+          pinned: Boolean(act?.pinned),
+        });
+      }
+    }
+
+    // 严格按「置顶优先 + 真实 MRU 游玩时间倒序」排列
+    saves.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return b.lastPlayedAt.localeCompare(a.lastPlayedAt);
+    });
+
+    // 构建父子级「正在玩的卡 → 下挂已有存档」（按卡维度 MRU 排序）
+    const groupMap = new Map<string, typeof saves>();
+    for (const s of saves) {
+      if (!s.worldBook) continue;
+      const list = groupMap.get(s.worldBook) || [];
+      list.push(s);
+      groupMap.set(s.worldBook, list);
+    }
+    const activeCards = Array.from(groupMap.entries()).map(([worldName, list]) => {
+      const wAct = activity.worlds[worldName];
+      const latest = list[0]!;
+      const cardPinned = Boolean(wAct?.pinned) || list.some((x) => x.pinned);
+      const lastPlayedAt = [wAct?.lastPlayedAt || '', latest.lastPlayedAt].sort().pop() || latest.lastPlayedAt;
+      return {
+        worldName,
+        lastPlayedAt,
+        pinned: cardPinned,
+        favorite: Boolean(wAct?.favorite),
+        latestSaveId: latest.saveId,
+        saveCount: list.length,
+        saves: list,
+      };
+    });
+    activeCards.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return b.lastPlayedAt.localeCompare(a.lastPlayedAt);
+    });
+
+    return { saves, activeCards, activity };
+  }
+
+  // 1. 统一角色卡库：叙忆原生世界书 + 原生 SillyTavern 角色卡库（融合 MRU 在玩状态与下挂存档）
   router.get('/worlds', async (req: Request, res: Response) => {
     try {
       const stReq = req as unknown as StRequestLike;
       const root = getUserNarramemRoot(stReq, opts.dataRoot);
-      const rawWorlds = await listWorlds(root);
+      const [rawWorlds, saveBundle] = await Promise.all([listWorlds(root), collectSavesWithActivity(root)]);
       const worldNames = new Set(rawWorlds.map((w) => w.name));
       const stLibraryCards = await listStLibraryCards(stReq.user?.directories, worldNames);
       const syncedFiles = new Set(stLibraryCards.filter((c) => c.kind === 'narramem').map((c) => c.fileName));
+      const activeByWorld = new Map(saveBundle.activeCards.map((c) => [c.worldName, c]));
+
       const worlds = rawWorlds.map((w) => {
         const expectedFile = stLibraryPngFileName(w.name);
+        const wAct = saveBundle.activity.worlds[w.name];
+        const grp = activeByWorld.get(w.name);
         return {
           ...w,
           stSynced: syncedFiles.has(expectedFile),
           stFileName: expectedFile,
+          lastPlayedAt: grp?.lastPlayedAt || wAct?.lastPlayedAt || '',
+          latestSaveId: grp?.latestSaveId || '',
+          saveCount: grp?.saveCount || 0,
+          saves: grp?.saves || [],
+          favorite: Boolean(wAct?.favorite),
+          pinned: Boolean(wAct?.pinned),
         };
       });
-      res.json({ ok: true, worlds, stLibraryCards });
+
+      // 默认按 MRU 顺序（置顶/最近游玩在前，未玩按名称）返回
+      worlds.sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        if (a.lastPlayedAt !== b.lastPlayedAt) return b.lastPlayedAt.localeCompare(a.lastPlayedAt);
+        return a.name.localeCompare(b.name, 'zh-CN');
+      });
+
+      res.json({ ok: true, worlds, stLibraryCards, activeCards: saveBundle.activeCards });
     } catch (err: any) {
       res.status(500).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  // 1c. 收藏或置顶某张角色卡
+  router.patch('/worlds/:world/meta', async (req: Request, res: Response) => {
+    try {
+      const root = getUserNarramemRoot(req as unknown as StRequestLike, opts.dataRoot);
+      const worldName = sanitizeSegment(String(req.params.world || ''), 60);
+      if (!worldName) {
+        res.status(400).json({ ok: false, message: '角色卡名称无效' });
+        return;
+      }
+      const meta = await updateWorldActivityMeta(root, worldName, {
+        favorite: req.body?.favorite,
+        pinned: req.body?.pinned,
+      });
+      res.json({ ok: true, worldName, meta });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
     }
   });
 
@@ -127,50 +257,73 @@ export function registerRuntimeRoutes(
     }
   });
 
-  // 2. 存档列表
+  // 2. 存档列表（按真实 MRU 排序 + 父子级 activeCards 分组）
   router.get('/saves', async (req: Request, res: Response) => {
     try {
       const root = getUserNarramemRoot(req as unknown as StRequestLike, opts.dataRoot);
-      const savesRoot = path.join(root, 'saves');
-      if (!(await exists(savesRoot))) {
-        res.json({ ok: true, saves: [] });
-        return;
-      }
-      const entries = await fs.readdir(savesRoot, { withFileTypes: true });
-      const saves: Array<Record<string, unknown>> = [];
-      for (const e of entries) {
-        if (!e.isDirectory() || e.name.startsWith('.')) continue;
-        const saveDir = path.join(savesRoot, e.name);
-        const cfg = await readSaveConfig(saveDir);
-        const turns = await listTurnNumbers(saveDir);
-        const sceneMeta = await readSceneMeta(saveDir);
-        const present = await readPresentNames(saveDir);
-        const stat = await fs.stat(saveDir);
-        saves.push({
-          saveId: e.name,
-          worldBook: cfg.worldBook,
-          userRole: cfg.userRole,
-          turns: turns.length > 0 ? Math.max(...turns) : 0,
-          day: sceneMeta.day || 1,
-          location: sceneMeta.location || '',
-          time: sceneMeta.time || '',
-          present,
-          updatedAt: stat.mtime.toISOString(),
-        });
-      }
-      saves.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
-      res.json({ ok: true, saves });
+      const { saves, activeCards } = await collectSavesWithActivity(root);
+      res.json({ ok: true, saves, activeCards });
     } catch (err: any) {
       res.status(500).json({ ok: false, message: err?.message || String(err) });
     }
   });
 
-  // 3. 零 Token 开新局建档
+  // 2b. 存档重命名与置顶
+  router.patch('/saves/:saveId', async (req: Request, res: Response) => {
+    try {
+      const root = getUserNarramemRoot(req as unknown as StRequestLike, opts.dataRoot);
+      const saveId = sanitizeSegment(req.params.saveId || '', 50);
+      const saveDir = path.join(root, 'saves', saveId);
+      if (!(await exists(saveDir))) {
+        res.status(404).json({ ok: false, message: '存档不存在' });
+        return;
+      }
+      const cfg = await readSaveConfig(saveDir);
+      const entry = await updateSaveActivityMeta(root, saveId, {
+        worldBook: cfg.worldBook,
+        pinned: req.body?.pinned,
+        displayName: req.body?.displayName,
+      });
+      res.json({ ok: true, saveId, meta: entry });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  // 2c. 删除指定存档（安全校验目录边界 + 同步清理活动账本）
+  router.delete('/saves/:saveId', async (req: Request, res: Response) => {
+    try {
+      const stReq = req as unknown as StRequestLike;
+      const root = getUserNarramemRoot(stReq, opts.dataRoot);
+      const saveId = sanitizeSegment(req.params.saveId || '', 50);
+      const savesRoot = path.resolve(root, 'saves');
+      const saveDir = path.resolve(savesRoot, saveId);
+      if (!saveDir.startsWith(savesRoot + path.sep) || !(await exists(saveDir))) {
+        res.status(404).json({ ok: false, message: '存档不存在' });
+        return;
+      }
+      const saveKey = `${getUserHandle(stReq)}::${saveId}`;
+      orchestrator.stopWriter(saveKey);
+      orchestrator.stopBackground(saveKey);
+      await fs.rm(saveDir, { recursive: true, force: true });
+      await removeSaveActivity(root, saveId);
+      res.json({ ok: true, deleted: saveId });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  // 3. 零 Token 开新局建档（自动记录 MRU 活动）
   router.post('/saves/bootstrap', async (req: Request, res: Response) => {
     try {
       const root = getUserNarramemRoot(req as unknown as StRequestLike, opts.dataRoot);
       const { worldName, userRole, roleSource, openingName, saveId } = req.body || {};
       const out = await bootstrapSave(root, { worldName, userRole, roleSource, openingName, saveId });
+      await touchSaveActivity(root, {
+        saveId: out.saveId,
+        worldBook: String(worldName || ''),
+        lastTurn: 0,
+      }).catch(() => {});
       res.json({ ok: true, ...out });
     } catch (err: any) {
       const status = err instanceof NarramemError ? err.status : 500;
@@ -234,6 +387,15 @@ export function registerRuntimeRoutes(
         }
       }
       const stReq = req as unknown as StRequestLike;
+      if (String(req.query.touch || '') === '1') {
+        const lastT = turns.length > 0 ? turns[turns.length - 1]! : undefined;
+        await touchSaveActivity(root, {
+          saveId,
+          worldBook: cfg.worldBook,
+          lastTurn: lastT?.turn ?? 0,
+          lastPreview: (lastT?.body || '').replace(/\s+/g, ' ').trim().slice(0, 70),
+        }).catch(() => {});
+      }
       const activeRun = orchestrator.getRun(`${getUserHandle(stReq)}::${saveId}`);
       res.json({
         ok: true,
@@ -461,7 +623,25 @@ export function registerRuntimeRoutes(
 
     res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache');
+    const saveDirForTouch = path.join(root, 'saves', saveId);
+    const saveCfgForTouch = await readSaveConfig(saveDirForTouch).catch(() => ({ worldBook: '' }));
+    if (saveCfgForTouch.worldBook) {
+      const preview = String(body.text || '').replace(/\s+/g, ' ').trim();
+      await touchSaveActivity(root, {
+        saveId,
+        worldBook: saveCfgForTouch.worldBook,
+        lastPreview: preview ? preview.slice(0, 70) : undefined,
+      }).catch(() => {});
+    }
     for await (const ev of run.subscribe(0)) {
+      if (ev.type === 'done' && saveCfgForTouch.worldBook) {
+        await touchSaveActivity(root, {
+          saveId,
+          worldBook: saveCfgForTouch.worldBook,
+          lastTurn: typeof (ev as any).payload?.turn === 'number' ? (ev as any).payload.turn : undefined,
+          lastPreview: String((ev as any).payload?.text || '').replace(/\s+/g, ' ').trim().slice(0, 70),
+        }).catch(() => {});
+      }
       if (res.writableEnded) break;
       res.write(`${JSON.stringify(ev)}\n`);
     }
@@ -627,7 +807,25 @@ export function registerRuntimeRoutes(
 
     res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache');
+    const saveDirForTouch = path.join(root, 'saves', saveId);
+    const saveCfgForTouch = await readSaveConfig(saveDirForTouch).catch(() => ({ worldBook: '' }));
+    if (saveCfgForTouch.worldBook) {
+      const preview = String(body.text || '').replace(/\s+/g, ' ').trim();
+      await touchSaveActivity(root, {
+        saveId,
+        worldBook: saveCfgForTouch.worldBook,
+        lastPreview: preview ? preview.slice(0, 70) : undefined,
+      }).catch(() => {});
+    }
     for await (const ev of run.subscribe(0)) {
+      if (ev.type === 'done' && saveCfgForTouch.worldBook) {
+        await touchSaveActivity(root, {
+          saveId,
+          worldBook: saveCfgForTouch.worldBook,
+          lastTurn: typeof (ev as any).payload?.turn === 'number' ? (ev as any).payload.turn : undefined,
+          lastPreview: String((ev as any).payload?.text || '').replace(/\s+/g, ' ').trim().slice(0, 70),
+        }).catch(() => {});
+      }
       if (res.writableEnded) break;
       res.write(`${JSON.stringify(ev)}\n`);
     }

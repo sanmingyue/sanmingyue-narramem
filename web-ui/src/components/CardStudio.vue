@@ -956,18 +956,31 @@ onMounted(async () => {
           </template>
         </div>
 
-        <!-- 视图 C：内置插件版写卡必读与分册教程 -->
+        <!-- 视图 C：内置插件版写卡必读与分册教程 + 一键导出本地 IDE Skill -->
         <div v-else class="flex-1 flex flex-col min-h-0 overflow-hidden">
-          <div class="p-2 border-b flex flex-wrap gap-1.5 nm-surface shrink-0" style="border-color: var(--border)">
-            <button
-              v-for="g in guides"
-              :key="g.id"
-              class="px-2.5 py-1 rounded-lg border cursor-pointer"
-              :style="activeGuideId === g.id ? 'background: var(--accent); color: var(--accent-ink); border-color: var(--accent)' : 'border-color: var(--border)'"
-              @click="activeGuideId = g.id"
+          <div class="p-2 border-b flex flex-wrap items-center justify-between gap-1.5 nm-surface shrink-0" style="border-color: var(--border)">
+            <div class="flex flex-wrap gap-1.5">
+              <button
+                v-for="g in guides"
+                :key="g.id"
+                class="px-2.5 py-1 rounded-lg border cursor-pointer"
+                :style="activeGuideId === g.id ? 'background: var(--accent); color: var(--accent-ink); border-color: var(--accent)' : 'border-color: var(--border)'"
+                @click="activeGuideId = g.id"
+              >
+                {{ g.id }}
+              </button>
+            </div>
+            <a
+              data-testid="btn-export-skill-studio"
+              href="/api/plugins/narramem/studio/export-skill"
+              download="narramem-card-authoring-SKILL.md"
+              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px]"
+              style="border-color: var(--accent-line); color: var(--accent)"
+              title="下载 SKILL.md 放入本地 IDE（Antigravity / Claude Code / Cursor / Codex）即可本地写卡"
             >
-              {{ g.id }}
-            </button>
+              <NmIcon name="download" :size="11" />
+              <span>导出本地 IDE 写卡 Skill</span>
+            </a>
           </div>
           <div class="flex-1 overflow-y-auto p-5">
             <pre class="whitespace-pre-wrap leading-relaxed text-[13px]" style="font-family: var(--font-prose)">{{
