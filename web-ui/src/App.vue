@@ -1,0 +1,2072 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import brandEmblemUrl from './assets/brand-emblem.webp';
+import heroTavernUrl from './assets/hero-tavern-vignette.webp';
+import { apiRequest, streamNdjson } from './api/client';
+import CardHost, { type PanelShortcutButton } from './components/CardHost.vue';
+import CardStudio from './components/CardStudio.vue';
+import GenericStatusBar, { type GenericVarSchema } from './components/GenericStatusBar.vue';
+import LifecycleDrawer from './components/LifecycleDrawer.vue';
+import NmIcon from './components/NmIcon.vue';
+import PresetManager, { type PresetSummaryItem } from './components/PresetManager.vue';
+import PromptPreviewModal from './components/PromptPreviewModal.vue';
+import NmAlert from './components/ui/NmAlert.vue';
+import NmModal from './components/ui/NmModal.vue';
+import NmPopconfirm from './components/ui/NmPopconfirm.vue';
+import NmToastHost, { type ToastItem } from './components/ui/NmToastHost.vue';
+import NmTooltip from './components/ui/NmTooltip.vue';
+import { audioEngine } from './utils/audio-engine';
+import { getCachedIllusBlob, makeIllusCacheKey, putCachedIllusBlob } from './utils/illus-db';
+import {
+  hideStreamingBodySignals,
+  renderStyledBlocks,
+  splitBodyParagraphs,
+  splitParagraphSentences,
+  splitStampAndBody,
+  tokenizeProseInline,
+  type FrontendBodyStyleRule,
+} from './utils/text-format';
+
+interface KernelStatus {
+  plugin: { id: string; name: string; version: string };
+  takeover: { enabled: boolean; mode: string; integrity: string; hasSentinel: boolean; hasBackup: boolean };
+  escapeRoutes: { classic: string; nativeQuery: string; parallelApp: string };
+}
+
+interface WorldSummary {
+  name: string;
+  cards: number;
+  openings: string[];
+  hasVars: boolean;
+  summary: string;
+  tags: string[];
+  stSynced?: boolean;
+  stFileName?: string;
+}
+
+interface StLibraryCardItem {
+  fileName: string;
+  name: string;
+  summary: string;
+  kind: 'narramem' | 'st_legacy';
+  worldName?: string;
+  hasLosslessBundle: boolean;
+  alreadyInWorlds: boolean;
+  avatarUrl: string;
+  tags: string[];
+  legacyFeatures?: {
+    hasMvu: boolean;
+    hasEjs: boolean;
+    hasRegexScripts: boolean;
+    hasTavernHelperScripts: boolean;
+  };
+}
+
+interface SaveItem {
+  saveId: string;
+  worldBook: string;
+  userRole: string;
+  lastTurn?: number;
+  turns?: number;
+  location?: string;
+  updatedAt: string;
+}
+
+interface TurnItem {
+  turn: number;
+  input: string;
+  body: string;
+  versions: number | { current: number; list: Array<{ nth: number; file: string; model?: string; elapsedMs?: number }> };
+  at?: number;
+}
+
+interface CardFaceMeta {
+  index: number;
+  name: string;
+  spot: string;
+}
+
+// 主工作区三核心视图（对话 / 角色卡 / 预设）+ 设置；「角色卡工坊」为独立整页替换，不与日常聊天混在一页
+const nav = ref<'play' | 'cards' | 'presets' | 'settings'>('play');
+const inStudioPage = ref(false);
+const studioTargetWorld = ref('');
+const studioInitialPrompt = ref('');
+
+const audioMuted = ref(false);
+const bodyStyles = ref<FrontendBodyStyleRule[]>([]);
+const panelButtonsMap = ref<Record<string, PanelShortcutButton[]>>({});
+const tailHostRefs = ref<Record<string, InstanceType<typeof CardHost> | null>>({});
+const editingTurn = ref<number | null>(null);
+const editingBodyDraft = ref('');
+
+// 视觉主题与阅读排版令牌（适配 1080p / 2K / 手机）
+const theme = ref<'ink' | 'warm' | 'paper' | 'auto'>(
+  (localStorage.getItem('nm_theme') as 'ink' | 'warm' | 'paper' | 'auto') || 'ink',
+);
+const fontSize = ref<number>(Number(localStorage.getItem('nm_font') || 16.5));
+const lineHeight = ref<number>(Number(localStorage.getItem('nm_lh') || 1.92));
+const readWidth = ref<number>(Number(localStorage.getItem('nm_readw') || 760));
+
+const viewportW = ref<number>(typeof window !== 'undefined' ? window.innerWidth : 1440);
+const isMobile = computed(() => viewportW.value < 960);
+const showLeftSidebar = ref(true);
+const showDrawer = ref(typeof window !== 'undefined' ? window.innerWidth >= 1024 : true);
+const showJumpBottom = ref(false);
+const saveSearch = ref('');
+const showPromptPreview = ref(false);
+const pendingTakeoverAction = ref<'enable' | 'disable' | null>(null);
+
+const kernel = ref<KernelStatus | null>(null);
+const worlds = ref<WorldSummary[]>([]);
+const stLibraryCards = ref<StLibraryCardItem[]>([]);
+const saves = ref<SaveItem[]>([]);
+const stPresets = ref<PresetSummaryItem[]>([]);
+const engineInfo = ref<any>(null);
+
+const currentSaveId = ref('');
+const saveConfig = ref<{ worldBook: string; userRole: string } | null>(null);
+const turns = ref<TurnItem[]>([]);
+const visibleLimit = ref(35);
+const sceneText = ref('');
+const varsObj = ref<Record<string, unknown>>({});
+const varSchema = ref<GenericVarSchema | null>(null);
+const characters = ref<Array<{ name: string; content: string; present: boolean }>>([]);
+const staleList = ref<Array<{ turn: number; why: string }>>([]);
+const cardFaces = ref<CardFaceMeta[]>([]);
+const fullscreenPanel = ref<CardFaceMeta | null>(null);
+
+const showNewGameModal = ref(false);
+const drawerRef = ref<InstanceType<typeof LifecycleDrawer> | null>(null);
+
+const inputText = ref('');
+const selectedStPreset = ref('');
+const mutedIds = ref<string[]>([]);
+const unmutedIds = ref<string[]>([]);
+const isGenerating = ref(false);
+const streamingBody = ref('');
+const streamingThink = ref('');
+const phaseText = ref('');
+const errorBanner = ref('');
+
+// L2 堆栈式 Toast
+const toasts = ref<ToastItem[]>([]);
+let nextToastId = 1;
+
+// 划句模式与镜头工具
+const pickMode = ref(false);
+const selectedQuote = ref<{ turn: number; text: string } | null>(null);
+const lensWords = ref(700);
+const lensHerChar = ref('');
+
+// 楼层插画缓存
+const turnIllusUrls = ref<Record<string, { url: string; seed: number; caption?: string }[]>>({});
+const drawingTurn = ref<number | null>(null);
+
+// 新建对话表单
+const newWorld = ref('');
+const newRole = ref('沈渡');
+const newOpening = ref('');
+
+// API 连接表单
+const epName = ref('default-oai');
+const epUrl = ref('');
+const epKey = ref('');
+const epModel = ref('');
+
+// NovelAI 生图设置
+const naiConfig = ref<any>({
+  model: 'nai-diffusion-4-5-full',
+  width: 832,
+  height: 1216,
+  steps: 28,
+  scale: 6.5,
+  artistPrefix: '',
+  negativePrompt: '',
+  token: '',
+  hasToken: false,
+  tokenSource: 'none',
+});
+const naiWarning = ref('');
+const naiQuotaText = ref('');
+
+// 老卡 PNG 导入诊断报告（L5 Modal）
+const importReport = ref<{
+  worldName: string;
+  readyToPlay?: boolean;
+  stats?: Record<string, number>;
+  legacyNotes: string[];
+} | null>(null);
+
+const scrollEl = ref<HTMLElement | null>(null);
+const inputAreaRef = ref<HTMLTextAreaElement | null>(null);
+
+const allPanelButtons = computed(() =>
+  Object.values(panelButtonsMap.value)
+    .flat()
+    .filter((b) => b.visible),
+);
+
+const filteredSaves = computed(() => {
+  const q = saveSearch.value.trim().toLowerCase();
+  if (!q) return saves.value;
+  return saves.value.filter(
+    (s) =>
+      s.saveId.toLowerCase().includes(q) ||
+      s.worldBook.toLowerCase().includes(q) ||
+      s.userRole.toLowerCase().includes(q),
+  );
+});
+
+const selectedPresetObj = computed(() => stPresets.value.find((p) => p.name === selectedStPreset.value) || null);
+const activeConflictCount = computed(() => {
+  const list = selectedPresetObj.value?.conflicts || [];
+  return list.filter((c) => !unmutedIds.value.includes(c.identifier)).length;
+});
+const selectedWorldObj = computed(() => worlds.value.find((w) => w.name === newWorld.value) || null);
+const visibleTurns = computed(() =>
+  turns.value.length > visibleLimit.value ? turns.value.slice(-visibleLimit.value) : turns.value,
+);
+const hiddenTurnCount = computed(() => Math.max(0, turns.value.length - visibleTurns.value.length));
+const presentNpcNames = computed(() => characters.value.filter((c) => c.present).map((c) => c.name));
+
+const tailPanels = computed(() => cardFaces.value.filter((p) => p.spot === '正文尾' || !p.spot));
+const drawerPanels = computed(() => cardFaces.value.filter((p) => p.spot === '抽屉'));
+const floatPanels = computed(() => cardFaces.value.filter((p) => p.spot === '悬浮'));
+const fullscreenCandidates = computed(() => cardFaces.value.filter((p) => p.spot === '整屏'));
+
+const showGenericTailStatusBar = computed(() => {
+  if (tailPanels.value.length > 0) return false;
+  if (!varSchema.value?.groups?.length) return false;
+  if (varSchema.value.rules?.['位置'] === '抽屉') return false;
+  return true;
+});
+
+const hideMobileTabs = computed(() => isMobile.value && nav.value === 'play' && Boolean(currentSaveId.value));
+
+function formatTurnLabel(turn: number): string {
+  return turn === 0 ? '开场' : `第 ${turn} 楼`;
+}
+
+function getTurnVersionCount(t: TurnItem): number {
+  return typeof t.versions === 'number' ? t.versions : t.versions?.list?.length || 1;
+}
+
+function getTurnVersionCurrent(t: TurnItem): number {
+  return typeof t.versions === 'number' ? t.at || 1 : t.versions?.current || 1;
+}
+
+function showToast(msg: string, tone: 'info' | 'success' | 'warning' = 'info') {
+  const id = nextToastId++;
+  toasts.value = [...toasts.value.slice(-2), { id, text: msg, tone }];
+  setTimeout(() => {
+    toasts.value = toasts.value.filter((x) => x.id !== id);
+  }, 3200);
+}
+
+function applyTypography() {
+  document.documentElement.style.setProperty('--said', `${fontSize.value}px`);
+  document.documentElement.style.setProperty('--said-lh', String(lineHeight.value));
+  document.documentElement.style.setProperty('--read-w', `${readWidth.value}px`);
+  localStorage.setItem('nm_font', String(fontSize.value));
+  localStorage.setItem('nm_lh', String(lineHeight.value));
+  localStorage.setItem('nm_readw', String(readWidth.value));
+}
+
+function autoResizeInput() {
+  const el = inputAreaRef.value;
+  if (!el) return;
+  el.style.height = 'auto';
+  el.style.height = `${Math.min(el.scrollHeight || 44, 150)}px`;
+}
+
+function onScrollBody() {
+  const el = scrollEl.value;
+  if (!el) return;
+  const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+  showJumpBottom.value = dist > 260;
+}
+
+function toggleAudioMute() {
+  audioMuted.value = !audioMuted.value;
+  audioEngine.setGlobalMuted(audioMuted.value);
+}
+
+function onPanelButtonsChanged(payload: { panelName: string; buttons: PanelShortcutButton[] }) {
+  panelButtonsMap.value = { ...panelButtonsMap.value, [payload.panelName]: payload.buttons };
+}
+
+function clickPanelButton(btn: PanelShortcutButton) {
+  tailHostRefs.value[btn.panelName]?.notifyButtonClick(btn.name);
+}
+
+function openStudioPage(worldName = '', prompt = '') {
+  studioTargetWorld.value = worldName || saveConfig.value?.worldBook || '';
+  studioInitialPrompt.value = prompt;
+  inStudioPage.value = true;
+}
+
+async function importFromStLibrary(card: StLibraryCardItem) {
+  try {
+    const res = await apiRequest<{ worldName: string; lossless: boolean; readyToPlay: boolean }>(
+      '/studio/worlds/import-st-character',
+      { method: 'POST', body: { fileName: card.fileName } },
+    );
+    await refreshAll(false);
+    if (res.lossless) {
+      showToast(`已无损展开叙忆卡「${res.worldName}」，可直接开始对话`, 'success');
+      newWorld.value = res.worldName;
+      newOpening.value = worlds.value.find((x) => x.name === res.worldName)?.openings?.[0] || '';
+      showNewGameModal.value = true;
+      nav.value = 'play';
+    } else {
+      showToast(`已拆包酒馆原卡「${res.worldName}」，已送入伪 IDE 写卡工坊`, 'success');
+      openStudioPage(
+        res.worldName,
+        '请先阅读《写卡必读》和《拆老卡》，帮我把这张来自酒馆卡库的传统角色卡完整转化为叙忆原生卡，保留原有设定与状态栏，并跑体检修到 0 错。',
+      );
+    }
+  } catch (err: any) {
+    showToast(`导入失败：${err?.message || String(err)}`, 'warning');
+  }
+}
+
+async function syncWorldCardToSt(worldName: string) {
+  try {
+    const res = await apiRequest<{ fileName: string }>(`/studio/worlds/${encodeURIComponent(worldName)}/sync-st`, {
+      method: 'POST',
+    });
+    await refreshAll(false);
+    showToast(`已同步到酒馆角色卡库（${res.fileName}，金色「叙忆」标签）`, 'success');
+  } catch (err: any) {
+    showToast(`同步失败：${err?.message || String(err)}`, 'warning');
+  }
+}
+
+function openWorldbookInDrawer() {
+  showDrawer.value = true;
+  nextTick(() => {
+    drawerRef.value?.openWorldbookTab?.();
+  });
+}
+
+function startEditTurnBody(t: TurnItem) {
+  editingTurn.value = t.turn;
+  editingBodyDraft.value = t.body;
+}
+
+async function saveEditedTurnBody(turnNum: number) {
+  if (!currentSaveId.value) return;
+  await apiRequest(`/saves/${encodeURIComponent(currentSaveId.value)}/turns/${turnNum}`, {
+    method: 'PATCH',
+    body: { body: editingBodyDraft.value },
+  });
+  editingTurn.value = null;
+  showToast(`已保存${formatTurnLabel(turnNum)}正文修改`, 'success');
+  await openSave(currentSaveId.value);
+}
+
+function onWorldChange() {
+  newOpening.value = selectedWorldObj.value?.openings?.[0] || '';
+}
+
+function applyEffectiveTheme(t: 'ink' | 'warm' | 'paper' | 'auto') {
+  const effective =
+    t === 'auto'
+      ? window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches
+        ? 'paper'
+        : 'ink'
+      : t;
+  document.documentElement.setAttribute('data-theme', effective);
+}
+
+function setTheme(t: 'ink' | 'warm' | 'paper' | 'auto') {
+  theme.value = t;
+  localStorage.setItem('nm_theme', t);
+  applyEffectiveTheme(t);
+}
+
+async function scrollToBottom() {
+  await nextTick();
+  if (scrollEl.value) {
+    scrollEl.value.scrollTop = scrollEl.value.scrollHeight;
+    showJumpBottom.value = false;
+  }
+}
+
+async function refreshAll(autoOpenFirst = true) {
+  errorBanner.value = '';
+  try {
+    const [k, w, s, p, e, n] = await Promise.all([
+      apiRequest<any>('/kernel/status'),
+      apiRequest<any>('/worlds'),
+      apiRequest<any>('/saves'),
+      apiRequest<any>('/st-presets'),
+      apiRequest<any>('/gateway/engines'),
+      apiRequest<any>('/visual/nai-config').catch(() => null),
+    ]);
+    kernel.value = k;
+    worlds.value = w.worlds || [];
+    stLibraryCards.value = w.stLibraryCards || [];
+    saves.value = s.saves || [];
+    stPresets.value = p.presets || [];
+    engineInfo.value = e;
+    if (n?.config) {
+      naiConfig.value = { ...naiConfig.value, ...n.config, token: '' };
+      naiWarning.value = n.freeTierWarning || '';
+    }
+
+    if (!newWorld.value && worlds.value.length > 0) {
+      newWorld.value = worlds.value[0]!.name;
+      newOpening.value = worlds.value[0]!.openings[0] || '';
+    }
+    if (!selectedStPreset.value && stPresets.value.length > 0) {
+      const savedPreset = localStorage.getItem('nm_selected_preset') || '';
+      const matched = stPresets.value.find((x) => x.name === savedPreset);
+      selectedStPreset.value = matched ? matched.name : stPresets.value[0]!.name;
+    }
+    if (autoOpenFirst && !isMobile.value && !currentSaveId.value && saves.value.length > 0) {
+      await openSave(saves.value[0]!.saveId);
+    }
+  } catch (err: any) {
+    errorBanner.value = `初始化失败：${err?.message || String(err)}`;
+  }
+}
+
+function onSelectPreset(name: string) {
+  selectedStPreset.value = name;
+  localStorage.setItem('nm_selected_preset', name);
+}
+
+async function openSave(saveId: string) {
+  currentSaveId.value = saveId;
+  cardFaces.value = [];
+  panelButtonsMap.value = {};
+  varSchema.value = null;
+  const sid = encodeURIComponent(saveId);
+  const [data, facesRes] = await Promise.all([
+    apiRequest<any>(`/saves/${sid}/turns`),
+    apiRequest<any>(`/saves/${sid}/card-faces`).catch(() => ({ panels: [] })),
+  ]);
+  saveConfig.value = data.config;
+  turns.value = data.turns || [];
+  sceneText.value = data.scene || '';
+  varsObj.value = data.vars || {};
+  varSchema.value = data.varSchema || null;
+  characters.value = data.characters || [];
+  staleList.value = data.stale || [];
+  bodyStyles.value = data.bodyStyles || [];
+  cardFaces.value = facesRes.panels || [];
+  if (!lensHerChar.value && presentNpcNames.value.length > 0) {
+    lensHerChar.value = presentNpcNames.value[0]!;
+  }
+  await drawerRef.value?.reload?.();
+  await scrollToBottom();
+}
+
+function leaveSaveOnMobile() {
+  currentSaveId.value = '';
+  saveConfig.value = null;
+  showDrawer.value = false;
+}
+
+async function createNewSave() {
+  if (!newWorld.value || !newRole.value.trim()) return;
+  try {
+    const res = await apiRequest<any>('/saves/bootstrap', {
+      method: 'POST',
+      body: {
+        worldName: newWorld.value,
+        userRole: newRole.value.trim(),
+        openingName: newOpening.value || undefined,
+      },
+    });
+    showNewGameModal.value = false;
+    inStudioPage.value = false;
+    showToast(`已开启新对话：${res.saveId}`, 'success');
+    await refreshAll(false);
+    nav.value = 'play';
+    await openSave(res.saveId);
+  } catch (err: any) {
+    errorBanner.value = err?.message || String(err);
+  }
+}
+
+async function stopCurrentTurn() {
+  if (!currentSaveId.value) return;
+  await apiRequest(`/saves/${encodeURIComponent(currentSaveId.value)}/stop`, { method: 'POST', body: {} });
+  isGenerating.value = false;
+  phaseText.value = '';
+  showToast('已停止本轮生成', 'info');
+}
+
+async function sendTurn(opts: { text?: string; redo?: number; ask?: string; narr?: string } = {}) {
+  if (!currentSaveId.value || isGenerating.value) return;
+  const text = (opts.text !== undefined ? opts.text : inputText.value).trim();
+  if (!text && !opts.redo) return;
+
+  isGenerating.value = true;
+  errorBanner.value = '';
+  streamingBody.value = '';
+  streamingThink.value = '';
+  phaseText.value = '正在准备上下文…';
+  if (!opts.redo && opts.text === undefined) {
+    inputText.value = '';
+    nextTick(autoResizeInput);
+  }
+
+  try {
+    const payload: Record<string, unknown> = {
+      saveId: currentSaveId.value,
+      text,
+      redo: opts.redo,
+      ask: opts.ask,
+      narr: opts.narr,
+      stPresetName: selectedStPreset.value || undefined,
+      mutedIdentifiers: mutedIds.value,
+      unmutedIdentifiers: unmutedIds.value,
+      autoMuteConflicts: true,
+    };
+
+    for await (const ev of streamNdjson<any>('/turn', payload)) {
+      if (ev.type === 'phase') phaseText.value = ev.text;
+      else if (ev.type === 'think') streamingThink.value += ev.text;
+      else if (ev.type === 'delta') {
+        streamingBody.value += ev.text;
+        scrollToBottom();
+      } else if (ev.type === 'tool') {
+        phaseText.value = `检索记忆：${ev.label}`;
+      } else if (ev.type === 'error') {
+        errorBanner.value = ev.message;
+      } else if (ev.type === 'done') {
+        streamingBody.value = '';
+        streamingThink.value = '';
+        phaseText.value = '正文已更新，后台叙忆正在同步状态…';
+        await openSave(currentSaveId.value);
+        setTimeout(() => currentSaveId.value && openSave(currentSaveId.value), 4000);
+        setTimeout(() => currentSaveId.value && openSave(currentSaveId.value), 10000);
+      }
+    }
+  } catch (err: any) {
+    errorBanner.value = err?.message || String(err);
+  } finally {
+    isGenerating.value = false;
+    setTimeout(() => {
+      if (!isGenerating.value) phaseText.value = '';
+    }, 4000);
+  }
+}
+
+async function runLens(mode: 'hold' | 'zoom' | 'her', turnNum?: number, quote?: string) {
+  if (!currentSaveId.value || isGenerating.value || turns.value.length === 0) return;
+  const targetTurn = turnNum ?? turns.value[turns.value.length - 1]!.turn;
+  isGenerating.value = true;
+  errorBanner.value = '';
+  streamingBody.value = '';
+  phaseText.value = mode === 'hold' ? '正在慢镜头展开当前画面…' : mode === 'zoom' ? '正在特写续写选中句…' : '正在切换角色视角补写…';
+
+  try {
+    for await (const ev of streamNdjson<any>('/lens', {
+      saveId: currentSaveId.value,
+      turn: targetTurn,
+      lensMode: mode,
+      words: lensWords.value,
+      quote: quote || selectedQuote.value?.text,
+      targetChar: lensHerChar.value || presentNpcNames.value[0] || '',
+      appendToTurn: true,
+    })) {
+      if (ev.type === 'phase') phaseText.value = ev.text;
+      else if (ev.type === 'delta') {
+        streamingBody.value += ev.text;
+        scrollToBottom();
+      } else if (ev.type === 'error') {
+        errorBanner.value = ev.message;
+      } else if (ev.type === 'done') {
+        streamingBody.value = '';
+        selectedQuote.value = null;
+        showToast(`补写内容已追加至${formatTurnLabel(targetTurn)}`, 'success');
+        await openSave(currentSaveId.value);
+      }
+    }
+  } catch (err: any) {
+    errorBanner.value = err?.message || String(err);
+  } finally {
+    isGenerating.value = false;
+    phaseText.value = '';
+  }
+}
+
+async function favoriteSentence(turnNum: number, sentence: string) {
+  if (!currentSaveId.value || !sentence.trim()) return;
+  await apiRequest(`/saves/${encodeURIComponent(currentSaveId.value)}/fav`, {
+    method: 'POST',
+    body: { turn: turnNum, text: sentence.trim() },
+  });
+  showToast('已加入收藏夹', 'success');
+  selectedQuote.value = null;
+  await drawerRef.value?.reload?.();
+}
+
+async function drawTurnIllus(turnNum: number, reroll = false) {
+  if (!currentSaveId.value || drawingTurn.value !== null) return;
+  drawingTurn.value = turnNum;
+  try {
+    const sid = encodeURIComponent(currentSaveId.value);
+    let meta = await apiRequest<{ blocks: Array<{ seed: number; caption?: string }> }>(`/saves/${sid}/illus/${turnNum}`);
+    if (!meta.blocks || meta.blocks.length === 0) {
+      showToast('正在构思本楼插画画面…', 'info');
+      meta = await apiRequest<{ blocks: Array<{ seed: number; caption?: string }> }>(`/saves/${sid}/illus/${turnNum}/generate-more`, {
+        method: 'POST',
+        body: { count: 1 },
+      });
+    }
+    const urls: Array<{ url: string; seed: number; caption?: string }> = [];
+    for (let i = 0; i < (meta.blocks || []).length; i++) {
+      const blk = meta.blocks[i]!;
+      const cacheKey = makeIllusCacheKey(currentSaveId.value, turnNum, i, blk.seed);
+      let blob = !reroll ? await getCachedIllusBlob(cacheKey) : null;
+      let usedSeed = blk.seed;
+
+      if (!blob) {
+        const csrfRes = await fetch('/csrf-token', { credentials: 'same-origin' });
+        const csrfJson = (await csrfRes.json().catch(() => ({}))) as { token?: string };
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (csrfJson.token && csrfJson.token !== 'disabled') headers['X-CSRF-TOKEN'] = csrfJson.token;
+        const resp = await fetch(`/api/plugins/narramem/saves/${sid}/illus/${turnNum}/draw`, {
+          method: 'POST',
+          headers,
+          credentials: 'same-origin',
+          body: JSON.stringify({ idx: i, reroll }),
+        });
+        if (!resp.ok) {
+          const msg = await resp.text();
+          throw new Error(msg || `生图失败 HTTP ${resp.status}`);
+        }
+        usedSeed = Number(resp.headers.get('X-Seed') || blk.seed);
+        blob = await resp.blob();
+        await putCachedIllusBlob(makeIllusCacheKey(currentSaveId.value, turnNum, i, usedSeed), blob, usedSeed);
+      }
+      urls.push({ url: URL.createObjectURL(blob), seed: usedSeed, caption: blk.caption });
+    }
+    turnIllusUrls.value[`T${turnNum}`] = urls;
+  } catch (err: any) {
+    showToast(`插画失败：${err?.message || String(err)}`, 'warning');
+  } finally {
+    drawingTurn.value = null;
+  }
+}
+
+async function switchVersion(turnNum: number, nextNth: number) {
+  if (!currentSaveId.value) return;
+  await apiRequest(`/saves/${encodeURIComponent(currentSaveId.value)}/version`, {
+    method: 'POST',
+    body: { turn: turnNum, nth: nextNth },
+  });
+  await openSave(currentSaveId.value);
+  showToast(`已切换至第 ${nextNth} 版`, 'info');
+}
+
+async function doRewind(toTurn: number) {
+  if (!currentSaveId.value) return;
+  await apiRequest(`/saves/${encodeURIComponent(currentSaveId.value)}/rewind`, {
+    method: 'POST',
+    body: { toTurn },
+  });
+  await openSave(currentSaveId.value);
+  showToast(`已退回至${formatTurnLabel(toTurn)}`, 'success');
+}
+
+async function saveCustomEndpoint() {
+  if (!epUrl.value.trim() || !epModel.value.trim()) {
+    errorBanner.value = '请填写接口地址（Base URL）和模型名称';
+    return;
+  }
+  await apiRequest('/gateway/engines', {
+    method: 'POST',
+    body: {
+      endpoints: [
+        {
+          name: epName.value.trim() || 'default-oai',
+          baseUrl: epUrl.value.trim(),
+          apiKey: epKey.value.trim(),
+          defaultModel: epModel.value.trim(),
+        },
+      ],
+      slots: {
+        writer: { mode: 'custom-endpoint', endpointName: epName.value.trim() || 'default-oai', model: epModel.value.trim() },
+        state: { mode: 'custom-endpoint', endpointName: epName.value.trim() || 'default-oai', model: epModel.value.trim() },
+        lens: { mode: 'custom-endpoint', endpointName: epName.value.trim() || 'default-oai', model: epModel.value.trim() },
+        write_card: { mode: 'custom-endpoint', endpointName: epName.value.trim() || 'default-oai', model: epModel.value.trim() },
+      },
+    },
+  });
+  epKey.value = '';
+  showToast('API 连接配置已保存', 'success');
+  await refreshAll(false);
+}
+
+async function saveNaiSettings() {
+  const res = await apiRequest<any>('/visual/nai-config', {
+    method: 'POST',
+    body: {
+      model: naiConfig.value.model,
+      width: Number(naiConfig.value.width),
+      height: Number(naiConfig.value.height),
+      steps: Number(naiConfig.value.steps),
+      scale: Number(naiConfig.value.scale),
+      artistPrefix: naiConfig.value.artistPrefix,
+      negativePrompt: naiConfig.value.negativePrompt,
+      ...(naiConfig.value.token?.trim() ? { token: naiConfig.value.token.trim() } : {}),
+    },
+  });
+  naiConfig.value.token = '';
+  naiWarning.value = res.freeTierWarning || '';
+  showToast('NovelAI 插画参数已保存', 'success');
+  await refreshAll(false);
+}
+
+async function checkNaiQuota() {
+  naiQuotaText.value = '查询中…';
+  try {
+    const q = await apiRequest<any>('/visual/nai-quota');
+    naiQuotaText.value = q.ok ? `订阅等级：${q.tier} ｜ 剩余点数：${q.anlas}` : q.message || '无法查询';
+  } catch (err: any) {
+    naiQuotaText.value = err?.message || '查询失败';
+  }
+}
+
+async function onUploadStPng(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  const base64 = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+  try {
+    const res = await apiRequest<any>('/worlds/import-st-png', {
+      method: 'POST',
+      body: { pngBase64: base64 },
+    });
+    importReport.value = {
+      worldName: res.worldName,
+      readyToPlay: res.readyToPlay,
+      stats: res.stats,
+      legacyNotes: res.legacyNotes || [],
+    };
+    showToast(`已导入角色卡：${res.worldName}`, 'success');
+    await refreshAll(false);
+  } catch (err: any) {
+    errorBanner.value = `导入角色卡失败：${err?.message || String(err)}`;
+  } finally {
+    input.value = '';
+  }
+}
+
+async function confirmTakeoverAction() {
+  const act = pendingTakeoverAction.value;
+  if (!act) return;
+  pendingTakeoverAction.value = null;
+  const enable = act === 'enable';
+  const res = await apiRequest<any>(`/kernel/takeover/${enable ? 'enable' : 'disable'}`, {
+    method: 'POST',
+    body: {},
+  });
+  showToast(
+    enable
+      ? '已设为默认打开叙忆，请重启 SillyTavern 生效'
+      : `已还原原版 SillyTavern 入口（${res.restoreMode}），请重启生效`,
+    'success',
+  );
+  await refreshAll(false);
+}
+
+function toggleUnmuteConflict(id: string) {
+  if (unmutedIds.value.includes(id)) {
+    unmutedIds.value = unmutedIds.value.filter((x) => x !== id);
+  } else {
+    unmutedIds.value = [...unmutedIds.value, id];
+  }
+}
+
+function handleResize() {
+  const prevW = viewportW.value;
+  viewportW.value = window.innerWidth;
+  // 从桌面拖拽缩小到手机宽度时自动收起浮层抽屉，避免挡住正文
+  if (prevW >= 960 && viewportW.value < 960) {
+    showDrawer.value = false;
+  }
+}
+
+async function handleVisibilityChange() {
+  if (document.hidden || !currentSaveId.value || isGenerating.value) return;
+  try {
+    const sid = encodeURIComponent(currentSaveId.value);
+    const data = await apiRequest<any>(`/saves/${sid}/turns`);
+    const srvTurns = data.turns || [];
+    const localLast = turns.value[turns.value.length - 1];
+    const srvLast = srvTurns[srvTurns.length - 1];
+    if (
+      srvTurns.length !== turns.value.length ||
+      (srvLast?.body || '') !== (localLast?.body || '')
+    ) {
+      await openSave(currentSaveId.value);
+    }
+  } catch {
+    // ignore transient offline
+  }
+}
+
+onMounted(() => {
+  applyEffectiveTheme(theme.value);
+  applyTypography();
+  window.addEventListener('resize', handleResize);
+  document.addEventListener('visibilitychange', handleVisibilityChange);
+  refreshAll(true);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', handleResize);
+  document.removeEventListener('visibilitychange', handleVisibilityChange);
+});
+</script>
+
+<template>
+  <!-- ==================== 独立整页模式：角色卡工坊（点开整页替换，点左上角「返回对话」回来） ==================== -->
+  <div v-if="inStudioPage" class="h-full flex flex-col overflow-hidden select-text">
+    <CardStudio
+      standalone
+      :worlds="worlds"
+      :presets="stPresets"
+      :initial-world="studioTargetWorld"
+      :initial-prompt="studioInitialPrompt"
+      @back="inStudioPage = false; studioInitialPrompt = ''; refreshAll(false)"
+      @refresh-worlds="refreshAll(false)"
+      @play-world="(w) => { inStudioPage = false; studioInitialPrompt = ''; newWorld = w; newOpening = worlds.find((x) => x.name === w)?.openings?.[0] || ''; showNewGameModal = true; nav = 'play'; }"
+      @toast="(m) => showToast(m, 'info')"
+    />
+    <NmToastHost :items="toasts" />
+  </div>
+
+  <!-- ==================== 日常游玩主工作区（左统一栏 | 正文绝对居中 | 右对称叙忆库） ==================== -->
+  <div v-else class="h-full flex flex-col lg:flex-row overflow-hidden select-text">
+    <!-- 桌面端唯一左栏（1080p 252px / 2K 272px） -->
+    <aside
+      v-if="!isMobile && (nav !== 'play' || showLeftSidebar)"
+      data-testid="desktop-rail"
+      class="w-[252px] 2xl:w-[272px] nm-surface border-r flex flex-col shrink-0 py-3.5 px-3 gap-2 overflow-hidden"
+    >
+      <!-- 品牌纹章 -->
+      <div class="flex items-center gap-2.5 px-1.5 pb-3 border-b shrink-0 w-full" style="border-color: var(--border)">
+        <img :src="brandEmblemUrl" alt="叙忆" class="w-8 h-8 object-contain shrink-0 select-none" />
+        <div class="min-w-0">
+          <div class="font-bold text-[15px] tracking-widest truncate" style="color: var(--fg-strong); font-family: var(--font-prose)">
+            叙忆
+          </div>
+          <div class="text-[10px] tracking-[0.18em] uppercase truncate" style="color: var(--fg-muted)">
+            Narramem
+          </div>
+        </div>
+      </div>
+
+      <!-- 主导航：三大日常玩家视图（对话 / 角色卡 / 预设） -->
+      <nav
+        class="grid grid-cols-3 gap-1 p-1 rounded-xl border shrink-0"
+        style="background: var(--bg-soft); border-color: var(--border)"
+      >
+        <button
+          data-testid="nav-play"
+          class="flex items-center justify-center gap-1 py-1.5 rounded-lg text-xs cursor-pointer transition"
+          :style="nav === 'play' ? 'background: var(--accent-soft); color: var(--accent); font-weight: 600' : 'color: var(--fg-muted)'"
+          @click="nav = 'play'"
+        >
+          <NmIcon name="play" :size="13" />
+          <span>对话</span>
+        </button>
+        <button
+          data-testid="nav-cards"
+          class="flex items-center justify-center gap-1 py-1.5 rounded-lg text-xs cursor-pointer transition"
+          :style="nav === 'cards' ? 'background: var(--accent-soft); color: var(--accent); font-weight: 600' : 'color: var(--fg-muted)'"
+          @click="nav = 'cards'"
+        >
+          <NmIcon name="cards" :size="13" />
+          <span>角色卡</span>
+        </button>
+        <button
+          data-testid="nav-presets"
+          class="flex items-center justify-center gap-1 py-1.5 rounded-lg text-xs cursor-pointer transition"
+          :style="nav === 'presets' ? 'background: var(--accent-soft); color: var(--accent); font-weight: 600' : 'color: var(--fg-muted)'"
+          @click="nav = 'presets'"
+        >
+          <NmIcon name="layers" :size="13" />
+          <span>预设</span>
+        </button>
+      </nav>
+
+      <!-- 对话列表 -->
+      <div v-if="nav === 'play'" data-testid="saves-sidebar" class="flex-1 min-h-0 flex flex-col gap-2 pt-1">
+        <div class="flex items-center justify-between px-1">
+          <span class="text-[11px] font-medium tracking-wide" style="color: var(--fg-muted)">对话记录 ({{ saves.length }})</span>
+          <button
+            data-testid="btn-new-game"
+            class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer"
+            style="background: var(--accent); color: var(--accent-ink)"
+            @click="showNewGameModal = true"
+          >
+            <NmIcon name="plus" :size="12" />
+            <span>新对话</span>
+          </button>
+        </div>
+
+        <div class="relative">
+          <span class="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" style="color: var(--fg-muted)">
+            <NmIcon name="search" :size="13" />
+          </span>
+          <input
+            v-model="saveSearch"
+            placeholder="搜索存档、角色卡…"
+            class="w-full nm-soft border rounded-lg pl-8 pr-2.5 py-1.5 text-xs focus:outline-none"
+          />
+        </div>
+
+        <div class="flex-1 overflow-y-auto space-y-1.5 pr-0.5">
+          <div v-if="filteredSaves.length === 0" class="text-xs py-6 text-center" style="color: var(--fg-muted)">
+            暂无对话记录
+          </div>
+          <button
+            v-for="s in filteredSaves"
+            :key="s.saveId"
+            :class="['nm-save-item w-full text-left px-3 py-2.5 rounded-xl border cursor-pointer', currentSaveId === s.saveId ? 'active' : 'nm-soft']"
+            @click="openSave(s.saveId)"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[13px] font-medium truncate" style="color: var(--fg-strong)">{{ s.saveId }}</span>
+              <span class="text-[10.5px] shrink-0" style="color: var(--accent)">
+                {{ formatTurnLabel(s.lastTurn ?? s.turns ?? 0) }}
+              </span>
+            </div>
+            <div class="text-[11px] mt-0.5 truncate" style="color: var(--fg-muted)">
+              {{ s.worldBook }} · {{ s.userRole }}
+            </div>
+          </button>
+        </div>
+      </div>
+
+      <div v-else class="flex-1"></div>
+
+      <!-- 左下角安静工具区：角色卡工坊（独立整页入口）+ 设置 + 主题 + 静音 + 原版酒馆 -->
+      <div class="pt-2.5 border-t flex flex-col gap-1.5 shrink-0 w-full" style="border-color: var(--border)">
+        <button
+          data-testid="nav-studio"
+          class="w-full px-2.5 py-2 rounded-lg text-xs cursor-pointer transition flex items-center justify-between hover:bg-white/[0.04]"
+          style="color: var(--fg)"
+          @click="openStudioPage()"
+        >
+          <span class="inline-flex items-center gap-2">
+            <NmIcon name="feather" :size="14" />
+            <span>角色卡工坊</span>
+          </span>
+          <NmIcon name="chevron-right" :size="13" />
+        </button>
+
+        <button
+          data-testid="nav-settings"
+          class="w-full px-2.5 py-2 rounded-lg text-xs cursor-pointer transition flex items-center gap-2"
+          :style="nav === 'settings' ? 'background: var(--accent-soft); color: var(--accent); font-weight: 600' : 'color: var(--fg-muted)'"
+          @click="nav = 'settings'"
+        >
+          <NmIcon name="settings" :size="14" />
+          <span>设置</span>
+        </button>
+
+        <div class="flex items-center gap-1.5 pt-0.5">
+          <div class="flex flex-1 rounded-lg overflow-hidden border text-[11px]" style="border-color: var(--border)">
+            <button
+              v-for="t in (['ink', 'warm', 'paper', 'auto'] as const)"
+              :key="t"
+              class="flex-1 py-1 cursor-pointer"
+              :style="theme === t ? 'background: var(--accent); color: var(--accent-ink); font-weight: 600' : 'background: transparent; color: var(--fg-muted)'"
+              @click="setTheme(t)"
+            >
+              {{ t === 'ink' ? '墨' : t === 'warm' ? '暖' : t === 'paper' ? '纸' : '自' }}
+            </button>
+          </div>
+          <NmTooltip :text="audioMuted ? '取消静音' : '静音背景音'">
+            <button
+              class="p-1.5 rounded-lg border cursor-pointer inline-flex items-center justify-center"
+              style="border-color: var(--border); color: var(--fg-muted)"
+              @click="toggleAudioMute"
+            >
+              <NmIcon :name="audioMuted ? 'volume-mute' : 'volume'" :size="14" />
+            </button>
+          </NmTooltip>
+        </div>
+
+        <a
+          href="/classic"
+          class="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg border text-xs hover:opacity-85 transition"
+          style="border-color: var(--border); color: var(--fg-muted)"
+        >
+          <span>原版酒馆</span>
+          <NmIcon name="external" :size="13" />
+        </a>
+      </div>
+    </aside>
+
+    <!-- ==================== 主工作视口 ==================== -->
+    <div class="flex-1 min-w-0 flex flex-col overflow-hidden relative">
+      <!-- L3 页内错误提示横幅 -->
+      <div v-if="errorBanner" class="px-4 py-2 shrink-0 z-30">
+        <NmAlert tone="error" closable @close="errorBanner = ''">
+          {{ errorBanner }}
+          <template #action>
+            <button
+              v-if="currentSaveId && !isGenerating"
+              class="px-2 py-0.5 rounded-md border text-[11px] cursor-pointer"
+              style="border-color: var(--danger); color: var(--danger)"
+              @click="errorBanner = ''; sendTurn({ redo: turns[turns.length - 1]?.turn })"
+            >
+              重试
+            </button>
+          </template>
+        </NmAlert>
+      </div>
+
+      <!-- ==================== 视图 1：对话（正文绝对居中 + 右侧对称叙忆库） ==================== -->
+      <div v-if="nav === 'play'" class="flex-1 flex overflow-hidden relative">
+        <!-- 手机端对话大厅 -->
+        <aside
+          v-if="isMobile && !currentSaveId"
+          data-testid="saves-sidebar"
+          class="w-full nm-surface flex flex-col shrink-0 overflow-hidden"
+        >
+          <div class="px-4 py-3 border-b flex items-center justify-between gap-2 nm-safe-top" style="border-color: var(--border)">
+            <div class="flex items-center gap-2">
+              <img :src="brandEmblemUrl" alt="叙忆" class="w-6 h-6 object-contain" />
+              <span class="text-sm font-bold tracking-wider" style="color: var(--fg-strong); font-family: var(--font-prose)">叙忆</span>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <button
+                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs cursor-pointer"
+                style="border-color: var(--border); color: var(--fg-muted)"
+                @click="openStudioPage()"
+              >
+                <NmIcon name="feather" :size="12" />
+                <span>工坊</span>
+              </button>
+              <button
+                data-testid="btn-new-game"
+                class="inline-flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-semibold cursor-pointer"
+                style="background: var(--accent); color: var(--accent-ink)"
+                @click="showNewGameModal = true"
+              >
+                <NmIcon name="plus" :size="13" />
+                <span>新对话</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="px-3 pt-2.5">
+            <input
+              v-model="saveSearch"
+              placeholder="搜索对话、角色卡…"
+              class="w-full nm-soft border rounded-xl px-3 py-2 text-xs focus:outline-none"
+            />
+          </div>
+
+          <div class="flex-1 overflow-y-auto p-3 space-y-2 pb-24">
+            <div v-if="filteredSaves.length === 0" class="py-12 text-center space-y-3" style="color: var(--fg-muted)">
+              <img :src="heroTavernUrl" alt="" class="w-64 mx-auto rounded-xl nm-hero-mask opacity-85" />
+              <div class="text-xs">暂无对话记录，开启你的第一段故事</div>
+              <button
+                class="px-4 py-2 rounded-xl text-xs font-semibold cursor-pointer"
+                style="background: var(--accent); color: var(--accent-ink)"
+                @click="showNewGameModal = true"
+              >
+                开启新对话
+              </button>
+            </div>
+            <button
+              v-for="s in filteredSaves"
+              :key="s.saveId"
+              class="w-full text-left p-3.5 rounded-xl border cursor-pointer nm-soft"
+              @click="openSave(s.saveId)"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-sm font-medium truncate" style="color: var(--fg-strong)">{{ s.saveId }}</span>
+                <span class="text-[11px] shrink-0" style="color: var(--accent)">
+                  {{ formatTurnLabel(s.lastTurn ?? s.turns ?? 0) }}
+                </span>
+              </div>
+              <div class="text-xs mt-1 truncate" style="color: var(--fg-muted)">
+                {{ s.worldBook }} · {{ s.userRole }}
+              </div>
+            </button>
+          </div>
+        </aside>
+
+        <!-- 中栏：绝对居中的沉浸式阅读舞台 -->
+        <main
+          v-if="!isMobile || Boolean(currentSaveId)"
+          data-testid="center-reading-stage"
+          class="flex-1 min-w-0 flex flex-col overflow-hidden relative nm-reading-stage"
+        >
+          <!-- 房间静谧顶栏 -->
+          <header
+            v-if="currentSaveId"
+            class="h-12 px-3 sm:px-5 border-b nm-glass flex items-center justify-between gap-2 shrink-0 nm-safe-top"
+          >
+            <div class="flex items-center gap-2 min-w-0">
+              <button
+                v-if="isMobile"
+                data-testid="btn-mobile-back"
+                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg nm-soft border text-xs cursor-pointer shrink-0"
+                @click="leaveSaveOnMobile"
+              >
+                <NmIcon name="arrow-left" :size="13" />
+                <span>对话列表</span>
+              </button>
+              <NmTooltip v-else :text="showLeftSidebar ? '收起左栏进入专注阅读' : '展开左侧栏'" side="bottom">
+                <button
+                  class="p-1.5 rounded-lg nm-soft border cursor-pointer shrink-0 inline-flex items-center justify-center"
+                  :style="showLeftSidebar ? 'color: var(--accent); border-color: var(--accent-line)' : 'color: var(--fg-muted)'"
+                  @click="showLeftSidebar = !showLeftSidebar"
+                >
+                  <NmIcon name="sidebar-left" :size="15" />
+                </button>
+              </NmTooltip>
+              <div class="min-w-0">
+                <div class="text-sm font-semibold truncate" style="color: var(--fg-strong)">{{ currentSaveId }}</div>
+                <div class="text-[11px] truncate" style="color: var(--fg-muted)">
+                  {{ saveConfig?.worldBook }} · {{ saveConfig?.userRole }}
+                </div>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-1.5 text-xs shrink-0">
+              <NmTooltip text="在右侧直接查阅当前世界书设定，不离开正文" side="bottom">
+                <button
+                  data-testid="btn-open-worldbook"
+                  class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg nm-soft border cursor-pointer"
+                  style="color: var(--fg-muted)"
+                  @click="openWorldbookInDrawer"
+                >
+                  <NmIcon name="book" :size="13" />
+                  <span class="hidden sm:inline">世界书</span>
+                </button>
+              </NmTooltip>
+              <NmTooltip text="预览最终发送给模型的提示词与记忆顺序" side="bottom">
+                <button
+                  data-testid="btn-prompt-preview"
+                  class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg nm-soft border cursor-pointer"
+                  style="color: var(--fg-muted)"
+                  @click="showPromptPreview = true"
+                >
+                  <NmIcon name="eye" :size="13" />
+                  <span class="hidden sm:inline">预览</span>
+                </button>
+              </NmTooltip>
+              <button
+                v-for="fp in fullscreenCandidates"
+                :key="fp.index"
+                class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border cursor-pointer"
+                style="border-color: var(--accent-line); color: var(--accent)"
+                @click="fullscreenPanel = fp"
+              >
+                <NmIcon name="expand" :size="13" />
+                <span>整屏</span>
+              </button>
+              <button
+                data-testid="btn-toggle-drawer"
+                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border cursor-pointer"
+                :style="showDrawer ? 'background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent)' : 'border-color: var(--border); color: var(--fg-muted)'"
+                @click="showDrawer = !showDrawer"
+              >
+                <NmIcon name="sidebar-right" :size="14" />
+                <span>叙忆栏</span>
+              </button>
+            </div>
+          </header>
+
+          <!-- 正文滚动区 -->
+          <div ref="scrollEl" class="flex-1 overflow-y-auto px-5 sm:px-8 py-6" @scroll="onScrollBody">
+            <!-- 空态欢迎画卷 -->
+            <div v-if="!currentSaveId" class="max-w-lg mx-auto text-center py-10 space-y-5">
+              <div class="relative mx-auto max-w-md overflow-hidden rounded-2xl">
+                <img :src="heroTavernUrl" alt="叙忆夜灯书案" class="w-full h-auto block nm-hero-mask" />
+              </div>
+              <div class="space-y-2">
+                <h1 class="text-2xl font-bold tracking-[0.12em]" style="color: var(--accent); font-family: var(--font-prose)">
+                  叙忆
+                </h1>
+                <p class="text-xs leading-relaxed max-w-sm mx-auto" style="color: var(--fg-muted)">
+                  静谧纯净的互动叙事空间：直接沿用你的酒馆预设与 API 连接，搭配三明月原创「叙忆」自动记忆系统与单尾状态栏。
+                </p>
+              </div>
+              <button
+                class="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl text-xs font-semibold cursor-pointer"
+                style="background: var(--accent); color: var(--accent-ink)"
+                @click="showNewGameModal = true"
+              >
+                <NmIcon name="plus" :size="14" />
+                <span>开启新对话</span>
+              </button>
+            </div>
+
+            <div v-else class="nm-read-col space-y-8 pb-12">
+              <div v-if="hiddenTurnCount > 0" class="text-center">
+                <button
+                  class="px-3.5 py-1.5 rounded-full text-xs nm-soft border cursor-pointer"
+                  style="color: var(--fg-muted)"
+                  @click="visibleLimit += 35"
+                >
+                  向上展开更早的 {{ hiddenTurnCount }} 楼记录
+                </button>
+              </div>
+
+              <article v-for="(t, tIdx) in visibleTurns" :key="t.turn" class="space-y-4">
+                <div v-if="tIdx > 0" class="flex items-center justify-center gap-3 py-1 opacity-30" aria-hidden="true">
+                  <span class="h-px flex-1 max-w-[120px]" style="background: var(--border-strong)"></span>
+                  <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
+                    <path d="M5 0.5L9.5 5L5 9.5L0.5 5Z" stroke="var(--accent)" stroke-width="0.9" />
+                  </svg>
+                  <span class="h-px flex-1 max-w-[120px]" style="background: var(--border-strong)"></span>
+                </div>
+
+                <div v-if="t.input" class="flex justify-end">
+                  <div class="max-w-[84%] px-4 py-2.5 rounded-2xl nm-mine-bubble text-sm leading-relaxed">
+                    <div class="text-[11px] mb-1 opacity-60">{{ saveConfig?.userRole || '玩家' }} · {{ formatTurnLabel(t.turn) }}</div>
+                    <div class="whitespace-pre-wrap">{{ t.input }}</div>
+                  </div>
+                </div>
+
+                <!-- 故事正文 -->
+                <div v-if="editingTurn === t.turn" class="space-y-2">
+                  <textarea
+                    v-model="editingBodyDraft"
+                    rows="8"
+                    class="w-full nm-soft border rounded-xl p-3.5 text-sm leading-relaxed focus:outline-none"
+                    style="font-family: var(--font-prose)"
+                  ></textarea>
+                  <div class="flex justify-end gap-2 text-xs">
+                    <button class="px-3 py-1 rounded-lg border cursor-pointer" style="border-color: var(--border)" @click="editingTurn = null">取消</button>
+                    <button class="px-3 py-1 rounded-lg cursor-pointer font-semibold" style="background: var(--accent); color: var(--accent-ink)" @click="saveEditedTurnBody(t.turn)">保存正文</button>
+                  </div>
+                </div>
+                <div v-else class="nm-prose">
+                  <div v-if="splitStampAndBody(t.body).stamp" class="nm-stamp">
+                    {{ splitStampAndBody(t.body).stamp }}
+                  </div>
+
+                  <template v-if="pickMode">
+                    <p v-for="(para, pi) in splitBodyParagraphs(hideStreamingBodySignals(splitStampAndBody(t.body).rest, bodyStyles))" :key="pi" class="mb-4">
+                      <span
+                        v-for="(sent, si) in splitParagraphSentences(para)"
+                        :key="si"
+                        class="cursor-pointer rounded px-0.5 hover:underline transition"
+                        :style="selectedQuote?.text === sent ? 'background: var(--accent); color: var(--accent-ink)' : ''"
+                        @click="selectedQuote = { turn: t.turn, text: sent }"
+                      >
+                        {{ sent }}
+                      </span>
+                    </p>
+                  </template>
+                  <template v-else>
+                    <div v-for="(blk, bi) in renderStyledBlocks(splitStampAndBody(t.body).rest, bodyStyles)" :key="bi" class="mb-4">
+                      <div v-if="blk.kind === 'bubble'" class="inline-block max-w-[85%] nm-soft border rounded-2xl px-3.5 py-2 text-sm">
+                        <div class="text-[11px] font-semibold mb-0.5" style="color: var(--accent)">{{ blk.speaker }}</div>
+                        <div class="whitespace-pre-wrap">{{ blk.text }}</div>
+                      </div>
+                      <div v-else-if="blk.kind === 'mark'" class="nm-soft border-l-2 px-3 py-1.5 rounded-r text-xs" style="border-color: var(--accent)">
+                        <span class="font-semibold mr-1.5" style="color: var(--accent)">{{ blk.badge }}</span>
+                        <span>{{ blk.text }}</span>
+                      </div>
+                      <p v-else class="whitespace-pre-wrap">
+                        <template v-for="(tok, ti) in tokenizeProseInline(blk.text)" :key="ti">
+                          <span v-if="tok.kind === 'quote'" class="nm-quote">{{ tok.text }}</span>
+                          <em v-else-if="tok.kind === 'em'" class="italic opacity-90">{{ tok.text }}</em>
+                          <template v-else>{{ tok.text }}</template>
+                        </template>
+                      </p>
+                    </div>
+                  </template>
+                </div>
+
+                <!-- 划句浮条 -->
+                <div
+                  v-if="pickMode && selectedQuote && selectedQuote.turn === t.turn"
+                  class="nm-soft border rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                >
+                  <span class="truncate">已选：「{{ selectedQuote.text }}」</span>
+                  <div class="flex gap-1.5 shrink-0">
+                    <button
+                      class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg cursor-pointer font-semibold"
+                      style="background: var(--accent); color: var(--accent-ink)"
+                      @click="favoriteSentence(t.turn, selectedQuote.text)"
+                    >
+                      <NmIcon name="star" :size="12" />
+                      <span>收藏</span>
+                    </button>
+                    <button
+                      class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border cursor-pointer"
+                      style="border-color: var(--border)"
+                      @click="runLens('zoom', t.turn, selectedQuote.text)"
+                    >
+                      <NmIcon name="eye" :size="12" />
+                      <span>特写续写</span>
+                    </button>
+                  </div>
+                </div>
+
+                <!-- 本楼插画 -->
+                <div v-if="turnIllusUrls[`T${t.turn}`]?.length" class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <figure
+                    v-for="(img, ii) in turnIllusUrls[`T${t.turn}`]"
+                    :key="ii"
+                    class="nm-surface border rounded-xl overflow-hidden"
+                  >
+                    <img :src="img.url" :alt="img.caption || '插画'" class="w-full h-auto block" />
+                    <figcaption class="px-3 py-1.5 text-[11px] flex justify-between items-center" style="color: var(--fg-muted)">
+                      <span class="truncate">{{ img.caption || `种子 ${img.seed}` }}</span>
+                      <button class="underline cursor-pointer shrink-0 ml-2" @click="drawTurnIllus(t.turn, true)">重新绘制</button>
+                    </figcaption>
+                  </figure>
+                </div>
+
+                <!-- 楼层克制操作条（退回接入 L4 Popconfirm 防误触！） -->
+                <div v-if="t.turn > 0" class="flex flex-wrap items-center gap-3.5 text-xs pt-0.5 opacity-60 hover:opacity-100 transition" style="color: var(--fg-muted)">
+                  <span v-if="getTurnVersionCount(t) > 1" class="inline-flex items-center gap-1">
+                    <button
+                      class="p-0.5 rounded nm-soft cursor-pointer"
+                      :disabled="getTurnVersionCurrent(t) <= 1"
+                      @click="switchVersion(t.turn, getTurnVersionCurrent(t) - 1)"
+                    >
+                      <NmIcon name="chevron-left" :size="12" />
+                    </button>
+                    <span class="font-mono text-[11px]">{{ getTurnVersionCurrent(t) }}/{{ getTurnVersionCount(t) }}</span>
+                    <button
+                      class="p-0.5 rounded nm-soft cursor-pointer"
+                      :disabled="getTurnVersionCurrent(t) >= getTurnVersionCount(t)"
+                      @click="switchVersion(t.turn, getTurnVersionCurrent(t) + 1)"
+                    >
+                      <NmIcon name="chevron-right" :size="12" />
+                    </button>
+                  </span>
+                  <button class="inline-flex items-center gap-1 hover:underline cursor-pointer" :disabled="isGenerating" @click="sendTurn({ redo: t.turn })">
+                    <NmIcon name="refresh" :size="12" />
+                    <span>重写</span>
+                  </button>
+                  <button
+                    class="inline-flex items-center gap-1 hover:underline cursor-pointer"
+                    :disabled="isGenerating || drawingTurn === t.turn"
+                    @click="drawTurnIllus(t.turn, false)"
+                  >
+                    <NmIcon name="brush" :size="12" />
+                    <span>{{ drawingTurn === t.turn ? '绘制中…' : '生成插画' }}</span>
+                  </button>
+                  <button class="inline-flex items-center gap-1 hover:underline cursor-pointer" :disabled="isGenerating" @click="startEditTurnBody(t)">
+                    <NmIcon name="edit" :size="12" />
+                    <span>编辑</span>
+                  </button>
+                  <NmPopconfirm
+                    :title="`退回至${formatTurnLabel(t.turn)}？`"
+                    desc="该楼之后的对话、变量与记忆状态将回退清除，无法撤销。"
+                    confirm-text="确认退回"
+                    align="left"
+                    @confirm="doRewind(t.turn)"
+                  >
+                    <button data-testid="btn-rewind-turn" class="inline-flex items-center gap-1 hover:underline cursor-pointer" :disabled="isGenerating">
+                      <NmIcon name="rewind" :size="12" />
+                      <span>退回此楼</span>
+                    </button>
+                  </NmPopconfirm>
+                </div>
+              </article>
+
+              <!-- 单尾状态栏（全场仅 1 份，只挂最后一楼末尾） -->
+              <div v-if="tailPanels.length > 0 && saveConfig" data-testid="tail-sandbox-status-bar" class="space-y-3 pt-2">
+                <CardHost
+                  v-for="p in tailPanels"
+                  :key="p.index"
+                  :ref="(el: any) => { if (el) tailHostRefs[p.name] = el; }"
+                  :save-id="currentSaveId"
+                  :world-book="saveConfig.worldBook"
+                  :user-role="saveConfig.userRole"
+                  :panel-index="p.index"
+                  :panel-name="p.name"
+                  :spot="p.spot"
+                  :theme="theme"
+                  :vars-snapshot="varsObj"
+                  @vars-updated="varsObj = $event"
+                  @send-turn="sendTurn({ text: $event.text, narr: $event.narr })"
+                  @buttons-changed="onPanelButtonsChanged"
+                  @toast="(m) => showToast(m, 'info')"
+                />
+              </div>
+              <div v-else-if="showGenericTailStatusBar" class="pt-2">
+                <GenericStatusBar :schema="varSchema" :values="varsObj" />
+              </div>
+
+              <!-- 实时流式输出区 -->
+              <div v-if="isGenerating || streamingBody" class="space-y-2 border-t pt-4" style="border-color: var(--border)">
+                <div class="text-xs flex items-center gap-2" style="color: var(--accent)">
+                  <span class="inline-block w-1.5 h-1.5 rounded-full animate-pulse" style="background: var(--accent)"></span>
+                  <span>{{ phaseText || '正在生成…' }}</span>
+                </div>
+                <details v-if="streamingThink" class="text-xs nm-soft p-2.5 rounded-lg border">
+                  <summary class="cursor-pointer" style="color: var(--fg-muted)">思考过程</summary>
+                  <pre class="mt-2 whitespace-pre-wrap opacity-80">{{ streamingThink }}</pre>
+                </details>
+                <div class="nm-prose whitespace-pre-wrap">{{ hideStreamingBodySignals(streamingBody, bodyStyles) }}</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 悬浮回底 -->
+          <button
+            v-if="showJumpBottom && currentSaveId"
+            class="absolute right-5 bottom-36 z-20 inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-xs shadow-lg border cursor-pointer nm-glass"
+            style="color: var(--accent); border-color: var(--accent-line)"
+            @click="scrollToBottom"
+          >
+            <NmIcon name="arrow-down" :size="13" />
+            <span>回到底部</span>
+          </button>
+
+          <!-- 底部输入停靠区（干净通用，彻底移除私人档位按钮） -->
+          <div v-if="currentSaveId" class="border-t nm-glass px-3.5 sm:px-6 pt-2.5 nm-safe-bottom shrink-0 space-y-2">
+            <div class="nm-read-col space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-1.5 text-xs" style="color: var(--fg-muted)">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <NmTooltip text="点选正文中的任意句子进行收藏或特写续写">
+                    <button
+                      class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border cursor-pointer transition"
+                      :style="pickMode ? 'background: var(--accent); color: var(--accent-ink); border-color: var(--accent)' : 'border-color: var(--border)'"
+                      @click="pickMode = !pickMode; selectedQuote = null"
+                    >
+                      <NmIcon name="quote" :size="12" />
+                      <span>{{ pickMode ? '划句中' : '划句' }}</span>
+                    </button>
+                  </NmTooltip>
+
+                  <NmTooltip text="停留在当前时刻细写画面，不推进时间">
+                    <button
+                      class="px-2 py-0.5 rounded-md border cursor-pointer"
+                      style="border-color: var(--border)"
+                      :disabled="isGenerating || turns.length === 0"
+                      @click="runLens('hold')"
+                    >
+                      慢镜头
+                    </button>
+                  </NmTooltip>
+
+                  <NmTooltip v-if="presentNpcNames.length > 0" text="切换在场角色的视角补写这一刻">
+                    <button
+                      class="px-2 py-0.5 rounded-md border cursor-pointer hidden sm:inline-block"
+                      style="border-color: var(--border)"
+                      :disabled="isGenerating || turns.length === 0"
+                      @click="runLens('her')"
+                    >
+                      {{ lensHerChar || presentNpcNames[0] }}视角
+                    </button>
+                  </NmTooltip>
+                </div>
+
+                <!-- 预设快切 + 柔和冲突徽章（点击直达预设页开关条目） -->
+                <div class="flex items-center gap-1.5">
+                  <select
+                    v-if="stPresets.length > 0"
+                    data-testid="play-preset-select"
+                    :value="selectedStPreset"
+                    aria-label="切换聊天预设"
+                    class="nm-soft border rounded-md px-2 py-0.5 text-[11px] max-w-[160px] sm:max-w-[220px]"
+                    @change="onSelectPreset(($event.target as HTMLSelectElement).value)"
+                  >
+                    <option v-for="p in stPresets" :key="p.name" :value="p.name">{{ p.name }}</option>
+                  </select>
+                  <NmTooltip v-if="activeConflictCount > 0" text="已自动停用与叙忆冲突的旧指令，点击前往预设页查看或恢复">
+                    <button
+                      data-testid="btn-conflict-badge"
+                      class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] cursor-pointer"
+                      style="border-color: var(--ok); color: var(--ok)"
+                      @click="nav = 'presets'"
+                    >
+                      <NmIcon name="shield" :size="12" />
+                      <span>已停用 {{ activeConflictCount }} 冲突</span>
+                    </button>
+                  </NmTooltip>
+                </div>
+              </div>
+
+              <!-- 沙箱卡片注册的底部快捷按钮栏 -->
+              <div v-if="allPanelButtons.length > 0" class="flex flex-wrap gap-1.5">
+                <button
+                  v-for="(btn, bi) in allPanelButtons"
+                  :key="`${btn.panelName}_${btn.name}_${bi}`"
+                  class="px-2.5 py-1 rounded-lg nm-soft border text-xs cursor-pointer hover:opacity-90"
+                  style="border-color: var(--accent-line); color: var(--accent)"
+                  @click="clickPanelButton(btn)"
+                >
+                  {{ btn.name }}
+                </button>
+              </div>
+
+              <div class="flex items-end gap-2">
+                <textarea
+                  ref="inputAreaRef"
+                  v-model="inputText"
+                  rows="1"
+                  placeholder="输入你的行动、对话，或（场外指令）… Ctrl+Enter 发送"
+                  class="flex-1 nm-soft border rounded-xl px-3.5 py-2.5 text-sm resize-none focus:outline-none leading-snug"
+                  @input="autoResizeInput"
+                  @keydown.ctrl.enter.prevent="isGenerating ? stopCurrentTurn() : sendTurn()"
+                ></textarea>
+                <button
+                  data-testid="btn-send"
+                  class="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl font-semibold text-sm cursor-pointer shrink-0"
+                  :style="isGenerating ? 'background: var(--danger); color: #fff' : 'background: var(--accent); color: var(--accent-ink)'"
+                  @click="isGenerating ? stopCurrentTurn() : sendTurn()"
+                >
+                  <NmIcon :name="isGenerating ? 'stop' : 'send'" :size="14" />
+                  <span>{{ isGenerating ? '停止' : '发送' }}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </main>
+
+        <!-- 右栏：对称叙忆栏（含本页世界书快查与用户画像） -->
+        <template v-if="showDrawer && currentSaveId && saveConfig">
+          <div
+            v-if="viewportW < 1024"
+            class="fixed inset-0 z-40 bg-black/55 flex justify-end"
+            @click.self="showDrawer = false"
+          >
+            <LifecycleDrawer
+              ref="drawerRef"
+              :save-id="currentSaveId"
+              :world-book="saveConfig.worldBook"
+              :user-role="saveConfig.userRole"
+              :theme="theme"
+              :scene-text="sceneText"
+              :vars-obj="varsObj"
+              :var-schema="varSchema"
+              :characters="characters"
+              :drawer-panels="drawerPanels"
+              show-close
+              @close="showDrawer = false"
+              @open-studio="openStudioPage($event)"
+              @refresh-save="openSave(currentSaveId)"
+              @toast="(m) => showToast(m, 'info')"
+              @vars-updated="varsObj = $event"
+              @send-turn="sendTurn({ text: $event.text, narr: $event.narr })"
+            />
+          </div>
+          <LifecycleDrawer
+            v-else
+            ref="drawerRef"
+            :save-id="currentSaveId"
+            :world-book="saveConfig.worldBook"
+            :user-role="saveConfig.userRole"
+            :theme="theme"
+            :scene-text="sceneText"
+            :vars-obj="varsObj"
+            :var-schema="varSchema"
+            :characters="characters"
+            :drawer-panels="drawerPanels"
+            @open-studio="openStudioPage($event)"
+            @refresh-save="openSave(currentSaveId)"
+            @toast="(m) => showToast(m, 'info')"
+            @vars-updated="varsObj = $event"
+            @send-turn="sendTurn({ text: $event.text, narr: $event.narr })"
+          />
+        </template>
+      </div>
+
+      <!-- ==================== 视图 2：角色卡画廊（2K/1080p 宽屏三列自适应） ==================== -->
+      <main v-else-if="nav === 'cards'" class="flex-1 overflow-y-auto p-4 sm:p-7 pb-24 lg:pb-10 nm-safe-top nm-reading-stage">
+        <div class="max-w-7xl mx-auto space-y-5">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h1 class="text-lg font-bold tracking-wide" style="color: var(--fg-strong); font-family: var(--font-prose)">角色卡</h1>
+              <p class="text-xs mt-0.5" style="color: var(--fg-muted)">支持直接导入旧酒馆 PNG 角色卡；纯文字卡导入即玩，含脚本/状态栏老卡可在工坊一键转写</p>
+            </div>
+            <div class="flex gap-2">
+              <label
+                class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold cursor-pointer"
+                style="background: var(--accent); color: var(--accent-ink)"
+              >
+                <NmIcon name="upload" :size="13" />
+                <span>导入 PNG 角色卡</span>
+                <input type="file" accept="image/png" class="hidden" @change="onUploadStPng" />
+              </label>
+              <button
+                class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs border cursor-pointer nm-surface"
+                @click="openStudioPage()"
+              >
+                <NmIcon name="feather" :size="13" />
+                <span>打开角色卡工坊</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+            <article v-for="w in worlds" :key="w.name" class="nm-surface border rounded-2xl overflow-hidden flex flex-col">
+              <div class="nm-card-banner relative px-4 py-3.5 border-b" style="border-color: var(--border)">
+                <div class="absolute inset-0 bg-gradient-to-r from-black/75 via-black/55 to-black/75"></div>
+                <div class="relative flex items-center justify-between gap-2">
+                  <div class="font-semibold text-base truncate text-[#f7f4ec]" style="font-family: var(--font-prose)">
+                    {{ w.name }}
+                  </div>
+                  <div class="flex items-center gap-1 shrink-0">
+                    <span class="text-[10px] px-2 py-0.5 rounded-full bg-[#d4a054]/20 text-[#f2c97d] border border-[#d4a054]/45">
+                      叙忆原生
+                    </span>
+                    <span class="text-[10px] px-2 py-0.5 rounded-full bg-black/55 text-[#d4a054] border border-[#d4a054]/30">
+                      {{ w.cards }} 条
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="p-4 flex-1 flex flex-col gap-3">
+                <p class="text-xs leading-relaxed line-clamp-2 flex-1" style="color: var(--fg-muted)">
+                  {{ w.summary || '叙忆原生结构角色卡与世界书' }}
+                </p>
+                <div class="flex flex-wrap gap-1.5 text-[11px]">
+                  <span v-if="w.stSynced" class="px-2 py-0.5 rounded-md border" style="border-color: var(--ok); color: var(--ok)">已同步酒馆卡库</span>
+                  <span v-if="w.hasVars" class="px-2 py-0.5 rounded-md" style="background: var(--accent-soft); color: var(--accent)">含单尾状态栏</span>
+                  <span class="px-2 py-0.5 rounded-md nm-soft">{{ w.openings.length }} 个开场白</span>
+                </div>
+                <div class="flex flex-wrap gap-1.5 pt-1">
+                  <button
+                    class="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                    style="background: var(--accent); color: var(--accent-ink)"
+                    @click="newWorld = w.name; newOpening = w.openings[0] || ''; showNewGameModal = true; nav = 'play'"
+                  >
+                    <NmIcon name="play" :size="12" />
+                    <span>开始对话</span>
+                  </button>
+                  <button
+                    class="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs border cursor-pointer"
+                    style="border-color: var(--border)"
+                    @click="openStudioPage(w.name)"
+                  >
+                    <NmIcon name="feather" :size="12" />
+                    <span>工坊编辑</span>
+                  </button>
+                  <button
+                    v-if="!w.stSynced"
+                    class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs border cursor-pointer"
+                    style="border-color: var(--border); color: var(--fg-muted)"
+                    title="写入酒馆原生角色卡目录并打金色「叙忆」标签"
+                    @click="syncWorldCardToSt(w.name)"
+                  >
+                    <NmIcon name="sparkles" :size="11" />
+                    <span>同步酒馆</span>
+                  </button>
+                  <a
+                    :href="`/api/plugins/narramem/studio/worlds/${encodeURIComponent(w.name)}/export-png`"
+                    class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs border"
+                    style="border-color: var(--border); color: var(--fg-muted)"
+                    title="导出无损 PNG 角色卡分享给他人"
+                    download
+                  >
+                    <NmIcon name="download" :size="11" />
+                    <span>导出 PNG</span>
+                  </a>
+                </div>
+              </div>
+            </article>
+          </div>
+
+          <!-- 原生 SillyTavern 角色卡库直连区块（免翻文件夹，一键转化老卡或无损展开分享卡） -->
+          <section
+            v-if="stLibraryCards.filter((c) => c.kind === 'st_legacy' || !c.alreadyInWorlds).length > 0"
+            data-testid="st-library-section"
+            class="space-y-3 pt-4 border-t"
+            style="border-color: var(--border)"
+          >
+            <div>
+              <h2 class="text-sm font-bold" style="color: var(--fg-strong); font-family: var(--font-prose)">
+                酒馆原卡库直连
+              </h2>
+              <p class="text-xs mt-0.5" style="color: var(--fg-muted)">
+                直接读取 SillyTavern 角色卡库中的 PNG：带叙忆标记的分享卡可无损展开即玩，传统老卡可一键送入伪 IDE 转化（原 PNG 纹丝不动）
+              </p>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 gap-3.5">
+              <article
+                v-for="c in stLibraryCards.filter((x) => x.kind === 'st_legacy' || !x.alreadyInWorlds)"
+                :key="c.fileName"
+                class="nm-surface border rounded-2xl p-3.5 flex gap-3 items-start"
+              >
+                <img
+                  :src="c.avatarUrl"
+                  :alt="c.name"
+                  class="w-14 h-20 rounded-xl object-cover shrink-0 border"
+                  style="border-color: var(--border)"
+                />
+                <div class="min-w-0 flex-1 space-y-1.5">
+                  <div class="flex items-center justify-between gap-1.5">
+                    <div class="font-semibold text-sm truncate" style="color: var(--fg-strong)">{{ c.name }}</div>
+                    <span
+                      class="text-[10px] px-1.5 py-0.5 rounded-full border shrink-0"
+                      :style="c.kind === 'narramem' ? 'border-color: var(--accent-line); color: var(--accent); background: var(--accent-soft)' : 'border-color: var(--border); color: var(--fg-muted)'"
+                    >
+                      {{ c.kind === 'narramem' ? '叙忆分享卡' : '传统酒馆卡' }}
+                    </span>
+                  </div>
+                  <p class="text-[11px] line-clamp-2 leading-relaxed" style="color: var(--fg-muted)">
+                    {{ c.summary || c.fileName }}
+                  </p>
+                  <div v-if="c.legacyFeatures" class="flex flex-wrap gap-1 text-[10px]">
+                    <span v-if="c.legacyFeatures.hasMvu" class="px-1.5 py-0.5 rounded nm-soft">含 MVU 变量</span>
+                    <span v-if="c.legacyFeatures.hasEjs" class="px-1.5 py-0.5 rounded nm-soft">含 EJS 脚本</span>
+                    <span v-if="c.legacyFeatures.hasRegexScripts" class="px-1.5 py-0.5 rounded nm-soft">含正则</span>
+                  </div>
+                  <div class="pt-1">
+                    <button
+                      class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium border cursor-pointer"
+                      :style="c.kind === 'narramem' ? 'background: var(--accent); color: var(--accent-ink); border-color: var(--accent)' : 'border-color: var(--accent-line); color: var(--accent)'"
+                      @click="importFromStLibrary(c)"
+                    >
+                      <NmIcon :name="c.kind === 'narramem' ? 'play' : 'feather'" :size="11" />
+                      <span>{{ c.kind === 'narramem' ? '无损展开并开玩' : '送进工坊转叙忆卡' }}</span>
+                    </button>
+                  </div>
+                </div>
+              </article>
+            </div>
+          </section>
+        </div>
+      </main>
+
+      <!-- ==================== 视图 3：酒馆式「预设」独立管理页 ==================== -->
+      <PresetManager
+        v-else-if="nav === 'presets'"
+        :presets="stPresets"
+        :selected-preset="selectedStPreset"
+        :has-active-save="Boolean(currentSaveId)"
+        @update:selected-preset="onSelectPreset"
+        @refresh-presets="refreshAll(false)"
+        @open-preview="showPromptPreview = true"
+        @toast="({ text, tone }) => showToast(text, tone || 'info')"
+      />
+
+      <!-- ==================== 视图 4：设置 ==================== -->
+      <main v-else class="flex-1 overflow-y-auto p-4 sm:p-7 pb-24 lg:pb-10 nm-safe-top nm-reading-stage">
+        <div class="max-w-3xl mx-auto space-y-5">
+          <!-- 1. 外观与阅读排版 -->
+          <section class="nm-surface border rounded-2xl p-5 space-y-3 text-xs">
+            <h2 class="text-sm font-bold" style="color: var(--fg-strong)">外观与阅读排版</h2>
+            <div class="flex flex-wrap items-center gap-2">
+              <span style="color: var(--fg-muted)">配色主题：</span>
+              <button
+                v-for="t in (['ink', 'warm', 'paper', 'auto'] as const)"
+                :key="t"
+                class="px-3 py-1 rounded-lg border cursor-pointer"
+                :style="theme === t ? 'background: var(--accent); color: var(--accent-ink); border-color: var(--accent)' : 'border-color: var(--border)'"
+                @click="setTheme(t)"
+              >
+                {{ t === 'ink' ? '墨夜' : t === 'warm' ? '暖咖' : t === 'paper' ? '纸白' : '跟随系统' }}
+              </button>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+              <label class="space-y-1">
+                <div class="flex justify-between"><span>正文字号</span><span class="font-mono">{{ fontSize }}px</span></div>
+                <input v-model.number="fontSize" type="range" min="13" max="24" step="0.5" class="w-full" @input="applyTypography" />
+              </label>
+              <label class="space-y-1">
+                <div class="flex justify-between"><span>行高</span><span class="font-mono">{{ lineHeight }}</span></div>
+                <input v-model.number="lineHeight" type="range" min="1.45" max="2.3" step="0.05" class="w-full" @input="applyTypography" />
+              </label>
+              <label class="space-y-1">
+                <div class="flex justify-between"><span>正文最大宽度</span><span class="font-mono">{{ readWidth }}px</span></div>
+                <input v-model.number="readWidth" type="range" min="580" max="1040" step="20" class="w-full" @input="applyTypography" />
+              </label>
+            </div>
+          </section>
+
+          <!-- 2. API 连接 -->
+          <section class="nm-surface border rounded-2xl p-5 space-y-3">
+            <h2 class="text-sm font-bold" style="color: var(--fg-strong)">API 连接</h2>
+            <p class="text-xs" style="color: var(--fg-muted)">
+              自动继承你在原版 SillyTavern 中已配好的全部连接配置（已识别 {{ engineInfo?.stProfiles?.length || 0 }} 个配置），也可在此直接添加自定义 OpenAI 兼容接口：
+            </p>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+              <input v-model="epUrl" placeholder="接口地址（如 https://.../v1）" class="nm-soft border rounded-lg px-3 py-2" />
+              <input v-model="epModel" placeholder="模型名称" class="nm-soft border rounded-lg px-3 py-2" />
+              <input v-model="epKey" type="password" placeholder="API 密钥（仅保存在本地后端，留空保持不变）" class="nm-soft border rounded-lg px-3 py-2" />
+              <button class="rounded-lg px-3 py-2 font-semibold cursor-pointer" style="background: var(--accent); color: var(--accent-ink)" @click="saveCustomEndpoint">
+                保存连接配置
+              </button>
+            </div>
+          </section>
+
+          <!-- 3. 插画生成（NovelAI） -->
+          <section class="nm-surface border rounded-2xl p-5 space-y-3">
+            <div class="flex items-center justify-between">
+              <h2 class="text-sm font-bold" style="color: var(--fg-strong)">插画生成（NovelAI）</h2>
+              <button class="px-2.5 py-1 rounded-lg border text-xs cursor-pointer" style="border-color: var(--border)" @click="checkNaiQuota">
+                查询剩余点数
+              </button>
+            </div>
+            <div class="text-xs" style="color: var(--fg-muted)">
+              密钥状态：
+              <b :style="{ color: 'var(--fg)' }">
+                {{
+                  naiConfig.tokenSource === 'narramem'
+                    ? `已配置叙忆独立密钥 (${naiConfig.maskedToken})`
+                    : naiConfig.tokenSource === 'st-novel'
+                      ? `已自动复用原版酒馆 NovelAI 密钥 (${naiConfig.maskedToken})`
+                      : '未配置'
+                }}
+              </b>
+              <span v-if="naiQuotaText" class="ml-3" style="color: var(--accent)">{{ naiQuotaText }}</span>
+            </div>
+            <NmAlert v-if="naiWarning" tone="warning">{{ naiWarning }}</NmAlert>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+              <select v-model="naiConfig.model" class="nm-soft border rounded-lg px-3 py-2">
+                <option value="nai-diffusion-4-5-full">NAI Diffusion 4.5 Full</option>
+                <option value="nai-diffusion-4-5-curated">NAI Diffusion 4.5 Curated</option>
+                <option value="nai-diffusion-5-full">NAI Diffusion 5 Full</option>
+                <option value="nai-diffusion-5-full-medium">NAI Diffusion 5 Full Medium（14步）</option>
+              </select>
+              <input v-model="naiConfig.token" type="password" placeholder="NovelAI Token（留空自动复用原版酒馆密钥）" class="nm-soft border rounded-lg px-3 py-2" />
+              <div class="flex gap-2">
+                <input v-model.number="naiConfig.width" type="number" step="64" placeholder="宽" class="w-1/3 nm-soft border rounded-lg px-2 py-2" />
+                <input v-model.number="naiConfig.height" type="number" step="64" placeholder="高" class="w-1/3 nm-soft border rounded-lg px-2 py-2" />
+                <input v-model.number="naiConfig.steps" type="number" placeholder="步数" class="w-1/3 nm-soft border rounded-lg px-2 py-2" />
+              </div>
+              <input v-model="naiConfig.artistPrefix" placeholder="全局画风前缀（选填）" class="nm-soft border rounded-lg px-3 py-2" />
+              <input v-model="naiConfig.negativePrompt" placeholder="全局负面提示词（选填）" class="md:col-span-2 nm-soft border rounded-lg px-3 py-2" />
+              <button class="md:col-span-2 rounded-lg px-3 py-2 font-semibold cursor-pointer" style="background: var(--accent); color: var(--accent-ink)" @click="saveNaiSettings">
+                保存插画参数
+              </button>
+            </div>
+          </section>
+
+          <!-- 4. 启动入口设置 -->
+          <section class="nm-surface border rounded-2xl p-5 space-y-3">
+            <h2 class="text-sm font-bold" style="color: var(--fg-strong)">启动入口设置</h2>
+            <div class="text-xs space-y-1" style="color: var(--fg-muted)">
+              <div>
+                当前状态：
+                <b :style="{ color: 'var(--fg)' }">
+                  {{ kernel?.takeover.enabled ? '默认打开叙忆（随时可访问 /classic 回到原版酒馆）' : '默认打开原版酒馆（通过顶栏「叙忆」入口进入）' }}
+                </b>
+              </div>
+              <div>原文件备份状态：<b :style="{ color: 'var(--ok)' }">{{ kernel?.takeover.integrity === 'patched-intact' || kernel?.takeover.integrity === 'clean' ? '完好，可一键恢复原版' : kernel?.takeover.integrity }}</b></div>
+            </div>
+            <div class="flex flex-wrap gap-2 pt-1 text-xs">
+              <button
+                class="px-3.5 py-1.5 rounded-lg cursor-pointer font-semibold"
+                style="background: var(--accent); color: var(--accent-ink)"
+                @click="pendingTakeoverAction = 'enable'"
+              >
+                设为默认进入叙忆
+              </button>
+              <button
+                class="px-3.5 py-1.5 rounded-lg border cursor-pointer"
+                style="border-color: var(--border)"
+                @click="pendingTakeoverAction = 'disable'"
+              >
+                还原为原版酒馆入口
+              </button>
+            </div>
+          </section>
+
+          <!-- 5. 关于与原创记忆架构署名 -->
+          <section class="nm-surface border rounded-2xl p-5 space-y-2 text-xs">
+            <h2 class="text-sm font-bold" style="color: var(--fg-strong)">关于叙忆（Narramem）与原创署名</h2>
+            <p class="leading-relaxed" style="color: var(--fg-muted)">
+              <b :style="{ color: 'var(--fg)' }">「叙忆（Narramem）」原创记忆架构</b>（三轨并发誊录、六组白名单落盘、用户画像归纳、时间线压缩、长局档案整理回滚、局部补算与 60 轮快照回退）由原作者 <b :style="{ color: 'var(--accent)' }">三明月 (sanmingyue)</b> 独立原创设计。
+            </p>
+            <p class="leading-relaxed" style="color: var(--fg-muted)">
+              任何引用、适配或基于本项目二次开发，均必须显著保留原作者「三明月 (sanmingyue)」对「叙忆」记忆结构的署名；未经原作者书面授权，不得用于商业用途或篡改归属声明。
+            </p>
+          </section>
+        </div>
+      </main>
+
+      <!-- 移动端底部毛玻璃主导航 -->
+      <nav
+        v-if="isMobile && !hideMobileTabs"
+        data-testid="mobile-bottom-tabs"
+        class="fixed left-0 right-0 bottom-0 z-30 border-t nm-glass flex items-stretch justify-around px-2 pt-1.5 nm-safe-bottom"
+      >
+        <button
+          v-for="item in ([
+            { id: 'play', icon: 'play', label: '对话' },
+            { id: 'cards', icon: 'cards', label: '角色卡' },
+            { id: 'presets', icon: 'layers', label: '预设' },
+            { id: 'settings', icon: 'settings', label: '设置' },
+          ] as const)"
+          :key="item.id"
+          :data-testid="`mobile-nav-${item.id}`"
+          class="flex-1 flex flex-col items-center justify-center py-1.5 rounded-lg text-[11px] gap-1 cursor-pointer"
+          :style="nav === item.id ? 'color: var(--accent); background: var(--accent-soft); font-weight: 600' : 'color: var(--fg-muted)'"
+          @click="nav = item.id"
+        >
+          <NmIcon :name="item.icon" :size="17" />
+          <span>{{ item.label }}</span>
+        </button>
+      </nav>
+    </div>
+
+    <!-- 悬浮 / 整屏沙箱面板 -->
+    <template v-if="currentSaveId && saveConfig">
+      <CardHost
+        v-for="p in floatPanels"
+        :key="`float_${p.index}`"
+        :save-id="currentSaveId"
+        :world-book="saveConfig.worldBook"
+        :user-role="saveConfig.userRole"
+        :panel-index="p.index"
+        :panel-name="p.name"
+        spot="悬浮"
+        :theme="theme"
+        :vars-snapshot="varsObj"
+        @vars-updated="varsObj = $event"
+        @send-turn="sendTurn({ text: $event.text, narr: $event.narr })"
+      />
+      <CardHost
+        v-if="fullscreenPanel"
+        :save-id="currentSaveId"
+        :world-book="saveConfig.worldBook"
+        :user-role="saveConfig.userRole"
+        :panel-index="fullscreenPanel.index"
+        :panel-name="fullscreenPanel.name"
+        spot="整屏"
+        :theme="theme"
+        :vars-snapshot="varsObj"
+        @vars-updated="varsObj = $event"
+        @send-turn="sendTurn({ text: $event.text, narr: $event.narr })"
+        @exit-fullscreen="fullscreenPanel = null"
+      />
+    </template>
+
+    <!-- L5 Modal：提示词组装预览 -->
+    <PromptPreviewModal
+      :open="showPromptPreview"
+      :save-id="currentSaveId"
+      :st-preset-name="selectedStPreset"
+      :input-text="inputText"
+      :muted-identifiers="mutedIds"
+      :unmuted-identifiers="unmutedIds"
+      @close="showPromptPreview = false"
+      @toggle-unmute="toggleUnmuteConflict"
+    />
+
+    <!-- L5 Modal：开启新对话 -->
+    <NmModal
+      :open="showNewGameModal"
+      title="开启新对话"
+      subtitle="直接加载角色卡开场白与初始状态，不消耗模型额度"
+      max-width="sm"
+      @close="showNewGameModal = false"
+    >
+      <div class="space-y-3 text-xs">
+        <div>
+          <label class="block mb-1" style="color: var(--fg-muted)">选择角色卡 / 世界书</label>
+          <select v-model="newWorld" class="w-full nm-soft border rounded-lg px-3 py-2" @change="onWorldChange">
+            <option v-for="w in worlds" :key="w.name" :value="w.name">
+              {{ w.name }}（{{ w.cards }} 条设定{{ w.hasVars ? ' · 含状态栏' : '' }}）
+            </option>
+          </select>
+        </div>
+        <div v-if="selectedWorldObj && selectedWorldObj.openings.length > 0">
+          <label class="block mb-1" style="color: var(--fg-muted)">选择开场白</label>
+          <select v-model="newOpening" class="w-full nm-soft border rounded-lg px-3 py-2">
+            <option v-for="op in selectedWorldObj.openings" :key="op" :value="op">{{ op }}</option>
+          </select>
+        </div>
+        <div>
+          <label class="block mb-1" style="color: var(--fg-muted)">你的角色称呼（自动替换 {{ '{' }}{{ '{' }}user{{ '}' }}{{ '}' }}）</label>
+          <input v-model="newRole" class="w-full nm-soft border rounded-lg px-3 py-2" />
+        </div>
+      </div>
+      <template #footer>
+        <button class="px-3.5 py-1.5 rounded-lg border text-xs cursor-pointer" style="border-color: var(--border)" @click="showNewGameModal = false">取消</button>
+        <button data-testid="btn-confirm-bootstrap" class="px-4 py-1.5 rounded-lg text-xs cursor-pointer font-semibold" style="background: var(--accent); color: var(--accent-ink)" @click="createNewSave">
+          开始对话
+        </button>
+      </template>
+    </NmModal>
+
+    <!-- L5 Modal：老卡 PNG 导入诊断报告 -->
+    <NmModal
+      :open="Boolean(importReport)"
+      :title="`角色卡导入完成：${importReport?.worldName || ''}`"
+      :subtitle="importReport?.readyToPlay ? '已自动整理为叙忆结构，可直接开始对话' : '包含旧式脚本或变量规则，建议在角色卡工坊完成转换'"
+      max-width="md"
+      @close="importReport = null"
+    >
+      <div v-if="importReport" class="space-y-3 text-xs">
+        <div v-if="importReport.stats" class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+          <div class="nm-soft border rounded-xl p-2.5">
+            <div style="color: var(--fg-muted)">常驻设定</div>
+            <div class="font-semibold mt-0.5">{{ importReport.stats.constantEntries }} 条</div>
+          </div>
+          <div class="nm-soft border rounded-xl p-2.5">
+            <div style="color: var(--fg-muted)">关键词触发</div>
+            <div class="font-semibold mt-0.5">{{ importReport.stats.keywordEntries }} 条</div>
+          </div>
+          <div class="nm-soft border rounded-xl p-2.5">
+            <div style="color: var(--fg-muted)">待转换旧项</div>
+            <div class="font-semibold mt-0.5" style="color: var(--accent)">
+              {{ (importReport.stats.pendingConvertEntries || 0) + (importReport.stats.pendingScripts || 0) }} 项
+            </div>
+          </div>
+        </div>
+        <div v-if="importReport.legacyNotes.length > 0" class="nm-soft border rounded-xl p-3 space-y-1">
+          <div v-for="(note, i) in importReport.legacyNotes" :key="i">· {{ note }}</div>
+        </div>
+      </div>
+      <template #footer>
+        <button class="px-3 py-1.5 rounded-lg border text-xs cursor-pointer" style="border-color: var(--border)" @click="importReport = null">关闭</button>
+        <button
+          v-if="importReport"
+          class="px-3.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+          style="background: var(--accent); color: var(--accent-ink)"
+          @click="const w = importReport.worldName; importReport = null; openStudioPage(w)"
+        >
+          在角色卡工坊中转换/查看
+        </button>
+      </template>
+    </NmModal>
+
+    <!-- L5 Modal：切换启动入口确认（需重启酒馆说明） -->
+    <NmModal
+      :open="Boolean(pendingTakeoverAction)"
+      :title="pendingTakeoverAction === 'enable' ? '设为默认进入叙忆？' : '还原为原版 SillyTavern 启动入口？'"
+      subtitle="变更将在重启 SillyTavern 后生效，你的全部存档与原版数据不受影响"
+      max-width="sm"
+      @close="pendingTakeoverAction = null"
+    >
+      <p class="text-xs leading-relaxed" style="color: var(--fg-muted)">
+        {{
+          pendingTakeoverAction === 'enable'
+            ? '启用后，直接打开酒馆首页将进入叙忆纯净界面；你随时可以通过顶部或 /classic 路径切回原版 SillyTavern。'
+            : '还原后，将逐字节恢复原版 SillyTavern 启动文件，首页恢复原版界面；叙忆仍可通过扩展入口访问。'
+        }}
+      </p>
+      <template #footer>
+        <button class="px-3 py-1.5 rounded-lg border text-xs cursor-pointer" style="border-color: var(--border)" @click="pendingTakeoverAction = null">取消</button>
+        <button
+          class="px-3.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+          style="background: var(--accent); color: var(--accent-ink)"
+          @click="confirmTakeoverAction"
+        >
+          确认切换
+        </button>
+      </template>
+    </NmModal>
+
+    <!-- L2 右下角堆栈式轻提示 -->
+    <NmToastHost :items="toasts" />
+  </div>
+</template>

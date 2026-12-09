@@ -1,0 +1,20 @@
+{
+  "name": "@narramem/server-plugin",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "dependencies": {
+    "@narramem/shared": "workspace:*",
+    "@narramem/vars-core": "workspace:*",
+    "@narramem/world-core": "workspace:*",
+    "@narramem/prompt-core": "workspace:*",
+    "@narramem/scribe-core": "workspace:*"
+  },
+  "devDependencies": {
+    "express": "^4.21.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}

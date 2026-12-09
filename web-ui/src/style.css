@@ -1,0 +1,290 @@
+@import "tailwindcss";
+
+/* ==========================================================================
+   叙忆 · Narramem 统一视觉令牌（静谧典藏书卷美学 · 零 Emoji · 正文绝对居中）
+   墨夜 / 暖咖 / 纸白 + 跟随系统
+   ========================================================================== */
+
+:root,
+html[data-theme="ink"] {
+  color-scheme: dark;
+  --font-ui: system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-prose: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "PingFang SC", "Microsoft YaHei", serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Consolas, Menlo, monospace;
+
+  --said: 16.5px;
+  --said-lh: 1.92;
+  --read-w: 740px;
+
+  --bg: #0e0f13;
+  --bg-elev: #14161b;
+  --bg-soft: #1a1d24;
+  --card-hover: #21252f;
+  --glass: rgba(16, 18, 23, 0.86);
+  --fg: #eae6dd;
+  --fg-strong: #f7f4ec;
+  --fg-muted: #8f8c84;
+  --border: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.14);
+
+  --accent: #d4a054;
+  --accent-ink: #171209;
+  --accent-soft: rgba(212, 160, 84, 0.13);
+  --accent-line: rgba(212, 160, 84, 0.34);
+  --talk: #f3dfb9;
+  --mine-bg: rgba(212, 160, 84, 0.09);
+  --mine-line: rgba(212, 160, 84, 0.24);
+
+  --danger: #e27872;
+  --ok: #66be88;
+  --info: #7ea3ec;
+  --grain-opacity: 0.26;
+}
+
+html[data-theme="warm"] {
+  color-scheme: dark;
+  --bg: #151210;
+  --bg-elev: #1c1815;
+  --bg-soft: #241f1b;
+  --card-hover: #2d2621;
+  --glass: rgba(24, 20, 17, 0.88);
+  --fg: #efe6d7;
+  --fg-strong: #faf3e8;
+  --fg-muted: #a29380;
+  --border: rgba(247, 228, 200, 0.085);
+  --border-strong: rgba(247, 228, 200, 0.16);
+
+  --accent: #dda356;
+  --accent-ink: #191309;
+  --accent-soft: rgba(221, 163, 86, 0.14);
+  --accent-line: rgba(221, 163, 86, 0.34);
+  --talk: #f7e2bc;
+  --mine-bg: rgba(221, 163, 86, 0.1);
+  --mine-line: rgba(221, 163, 86, 0.26);
+
+  --danger: #e27872;
+  --ok: #66be88;
+  --info: #85a9ee;
+  --grain-opacity: 0.22;
+}
+
+html[data-theme="paper"] {
+  color-scheme: light;
+  --bg: #f5f2eb;
+  --bg-elev: #fcfaf5;
+  --bg-soft: #eee9df;
+  --card-hover: #e6dfd2;
+  --glass: rgba(252, 250, 245, 0.9);
+  --fg: #25221d;
+  --fg-strong: #151310;
+  --fg-muted: #6e675c;
+  --border: rgba(38, 30, 20, 0.09);
+  --border-strong: rgba(38, 30, 20, 0.17);
+
+  --accent: #9f671c;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(159, 103, 28, 0.1);
+  --accent-line: rgba(159, 103, 28, 0.3);
+  --talk: #663e11;
+  --mine-bg: rgba(159, 103, 28, 0.075);
+  --mine-line: rgba(159, 103, 28, 0.24);
+
+  --danger: #bd3b2e;
+  --ok: #267848;
+  --info: #2e5fc2;
+  --grain-opacity: 0.03;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  height: 100dvh;
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-ui);
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  overflow: hidden;
+}
+
+/* 极细克制滚动条（不抢眼） */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(150, 145, 136, 0.22);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(212, 160, 84, 0.4);
+}
+
+body.nm-fullscreen-lock {
+  overflow: hidden !important;
+}
+
+.nm-surface {
+  background: var(--bg-elev);
+  border-color: var(--border);
+}
+
+.nm-soft {
+  background: var(--bg-soft);
+  border-color: var(--border);
+}
+
+.nm-glass {
+  background: var(--glass);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border-color: var(--border);
+}
+
+.nm-mine-bubble {
+  background: var(--mine-bg);
+  border: 1px solid var(--mine-line);
+}
+
+/* 中栏静谧棉纸底纹层（克制低对比，绝不抢正文） */
+.nm-reading-stage {
+  position: relative;
+  background-color: var(--bg);
+}
+.nm-reading-stage::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: url("./assets/paper-grain-dark.webp");
+  background-size: 360px 360px;
+  background-repeat: repeat;
+  opacity: var(--grain-opacity);
+  z-index: 0;
+}
+.nm-reading-stage > * {
+  position: relative;
+  z-index: 1;
+}
+
+.nm-read-col {
+  width: 100%;
+  max-width: var(--read-w);
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.nm-prose {
+  font-family: var(--font-prose);
+  font-size: var(--said);
+  line-height: var(--said-lh);
+  letter-spacing: 0.025em;
+  word-break: break-word;
+  color: var(--fg);
+}
+
+.nm-quote {
+  color: var(--talk);
+}
+
+.nm-stamp {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 2px 11px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  color: var(--accent);
+  margin-bottom: 14px;
+}
+
+/* 左侧当前选中存档的细金垂线 */
+.nm-save-item {
+  position: relative;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+.nm-save-item.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+.nm-save-item.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 2.5px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+/* 角色卡画廊封面横幅 */
+.nm-card-banner {
+  background-image: url("./assets/card-cover-default.webp");
+  background-size: cover;
+  background-position: center;
+}
+
+/* 欢迎页暗角渐隐画框 */
+.nm-hero-mask {
+  mask-image: radial-gradient(ellipse 84% 80% at 50% 48%, #000 58%, transparent 100%);
+  -webkit-mask-image: radial-gradient(ellipse 84% 80% at 50% 48%, #000 58%, transparent 100%);
+}
+
+/* 通用单尾状态栏（典藏细金顶边 + 静谧卡片） */
+.nm-vars {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-top: 1px solid var(--accent-line);
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+
+.nm-vrail {
+  flex: 1;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-soft);
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+
+.nm-vfill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+/* 移动端 / 触屏防 iOS 自动放大 */
+@media (pointer: coarse), (max-width: 959px) {
+  input,
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+}
+
+.nm-safe-bottom {
+  padding-bottom: calc(8px + env(safe-area-inset-bottom));
+}
+
+.nm-safe-top {
+  padding-top: env(safe-area-inset-top);
+}

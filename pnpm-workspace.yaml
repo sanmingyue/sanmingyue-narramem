@@ -1,0 +1,7 @@
+packages:
+  - 'packages/*'
+  - 'server-plugin'
+  - 'web-ui'
+
+allowBuilds:
+  esbuild: true

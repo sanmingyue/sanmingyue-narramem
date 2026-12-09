@@ -1,0 +1,25 @@
+# Dependencies & Build outputs
+node_modules/
+**/node_modules/
+**/dist/
+server-plugin/web-dist/
+.turbo/
+.vite/
+coverage/
+
+# Local secrets & private configs (HARD BLOCK)
+*.local.*
+.env
+.env.*
+secrets.json
+endpoints.local.json
+data/
+sandbox-st/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+.vscode/
+.idea/

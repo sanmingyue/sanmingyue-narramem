@@ -1,0 +1,29 @@
+{
+  "name": "sanmingyue-narramem",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Narramem (叙忆) — Next-generation Narrative & Memory Engine for SillyTavern by 三明月",
+  "author": "三明月 (sanmingyue)",
+  "license": "SEE LICENSE IN LICENSE",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r --filter \"@narramem/*\" build",
+    "build:all": "pnpm build && pnpm --filter \"@narramem/web-ui\" build",
+    "test": "vitest run",
+    "test:unit": "vitest run packages/ server-plugin/",
+    "test:watch": "vitest",
+    "typecheck": "pnpm -r typecheck",
+    "guard": "node scripts/guard-check.mjs",
+    "install:st": "node scripts/install.mjs",
+    "restore:st": "node scripts/restore.mjs"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.23",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4"
+  }
+}
