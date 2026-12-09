@@ -2,7 +2,7 @@
 
 A reversible dual-core plugin for SillyTavern (v1.19+) combining a dedicated UI, concurrent memory runtime, declarative variable status bars, a preset workbench, and a Pseudo-IDE card studio.
 
-[简体中文](README.md) · [Install Guide](docs/INSTALL_GUIDE.md) · [Card Authoring Guide](docs/CARD_AUTHORING_GUIDE.en.md) · [LICENSE](LICENSE) · [NOTICE](NOTICE)
+[简体中文](README.md) · [Install Guide](docs/INSTALL_GUIDE.md) · [User Guide (ZH)](docs/USER_GUIDE.md) · [Card Authoring Guide](docs/CARD_AUTHORING_GUIDE.en.md) · [LICENSE](LICENSE) · [NOTICE](NOTICE)
 
 > **Attribution**: The Narramem (叙忆) memory architecture was designed by **三明月 (sanmingyue)**. The plugin framework and UI are open-source; please retain attribution per [LICENSE](LICENSE) and [NOTICE](NOTICE) when referencing or building upon the memory architecture.
 

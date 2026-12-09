@@ -2,7 +2,7 @@
 
 为 SillyTavern（v1.19+）移植的双核插件，整合了独立界面、并发记忆、声明式变量状态栏、预设开关页与伪 IDE 写卡工具。
 
-[English](README.en.md) · [安装教程](docs/INSTALL_GUIDE.md) · [写卡教程](docs/CARD_AUTHORING_GUIDE.md) · [LICENSE](LICENSE) · [NOTICE](NOTICE)
+[English](README.en.md) · [安装教程](docs/INSTALL_GUIDE.md) · [模块使用教程](docs/USER_GUIDE.md) · [写卡教程](docs/CARD_AUTHORING_GUIDE.md) · [LICENSE](LICENSE) · [NOTICE](NOTICE)
 
 > **署名说明**：本项目的「叙忆（Narramem）」记忆架构由 **三明月（sanmingyue）** 原创设计，插件与界面开源，引用或二次开发记忆结构请按 [LICENSE](LICENSE) 与 [NOTICE](NOTICE) 保留署名。
 
