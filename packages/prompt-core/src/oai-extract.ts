@@ -63,7 +63,21 @@ export function extractOaiBody(
 }
 
 /**
- * 正文落盘前清洗：
+ * 落盘原稿轻清洗：仅剥离 HTML 注释与旧式冲突标签（MVU / StatusBlock），
+ * 完整保留 `<thinking>` / `<details>` / `<content>` / 剧情选项 / 剧场等标签，
+ * 供前端最新一楼执行玩家自己的全部 ST 正则美化渲染。
+ */
+export function scrubForStorage(text: string): string {
+  let out = String(text || '');
+  out = out.replace(/<!--[\s\S]*?-->/g, '');
+  out = out.replace(/<(UpdateVariable|StatusBlock)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
+  out = out.replace(/<(UpdateVariable|StatusBlock)\b[^>]*>[\s\S]*$/gi, '');
+  out = out.replace(/<StatusPlaceHolderImpl\s*\/?>/gi, '');
+  return out.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * 记忆/历史清本清洗（供叙忆后台、下一轮前文、以及非最新历史楼层纯净阅读使用）：
  * - 剥离 HTML 注释 <!-- --> 与思考标签 <thinking>/<thought>/<reasoning>（含截断未闭合块）；
  * - 剥离玩家 ST 预设常见尾部非正文折叠块（如 <details><summary>小总结</summary>...</details>）；
  * - 兼容 <content>...</content> 完整包裹，以及 ST Assistant Prefill 导致的“仅有闭合 </content>”续写场景。

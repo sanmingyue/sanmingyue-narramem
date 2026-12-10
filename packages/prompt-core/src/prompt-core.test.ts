@@ -2,13 +2,18 @@ import { describe, expect, it } from 'vitest';
 import {
   assembleWithStPreset,
   BUILTIN_AGENT_PRESET,
+  detectRichHtml,
   extractOaiBody,
   filterKnowingForWriter,
   inspectPresetEntries,
   packOaiPseudoJson,
   pickRelevantMemories,
+  REGEX_PLACEMENT,
+  runRegexScripts,
   scrubBodyNotes,
+  scrubForStorage,
   splitIntroTurns,
+  unwrapFencedHtmlBlocks,
   type NarramemFeedSlots,
   type StPresetJson,
 } from './index.js';
@@ -267,5 +272,94 @@ describe('M05 @narramem/prompt-core (Dual-Mode & ST Preset Hijacker)', () => {
     expect(assembled.injectedSlots).toEqual({ worldStatic: true, persona: true, history: true, dynamicFeed: true });
     // 确认原内置预设未被修改
     expect(BUILTIN_AGENT_PRESET.temperature).toBe(0.9);
+  });
+
+  it('supports ST post-processing (squash/strict/noass) while preserving trailing assistant prefill and regex engine', () => {
+    const prefillPreset: StPresetJson = {
+      squash_system_messages: true,
+      prompts: [
+        { identifier: 'sys1', name: '主破限', role: 'system', content: '系统主规则', enabled: true },
+        { identifier: 'worldInfoBefore', marker: true },
+        { identifier: 'chatHistory', marker: true },
+        { identifier: 'tail_sys', name: '尾部提示', role: 'system', content: '紧贴输入规则', enabled: true },
+        { identifier: 'tail_prefill', name: '卡思维链', role: 'assistant', content: '<thinking>', enabled: true },
+      ],
+      prompt_order: [
+        {
+          character_id: 100001,
+          order: [
+            { identifier: 'sys1', enabled: true },
+            { identifier: 'worldInfoBefore', enabled: true },
+            { identifier: 'chatHistory', enabled: true },
+            { identifier: 'tail_sys', enabled: true },
+            { identifier: 'tail_prefill', enabled: true },
+          ],
+        },
+      ],
+    };
+
+    // NoAss 模式：头部 system 合并为 1 条，中间所有历史与动态喂料压成 user，末尾预设 assistant Prefill 完整保留
+    const noass = assembleWithStPreset(prefillPreset, DEMO_SLOTS, { postProcessing: 'noass' });
+    expect(noass.messages.map((m) => m.role)).toEqual(['system', 'user', 'assistant']);
+    expect(noass.messages[1]?.content).toContain('<本局>');
+    expect(noass.messages[1]?.content).toContain('[Assistant]');
+    expect(noass.messages[2]?.content).toBe('<thinking>');
+
+    // auto 模式跟随 squash_system_messages=true：中间非开头 system 自动转为 user 并合并
+    const squashed = assembleWithStPreset(prefillPreset, DEMO_SLOTS, { postProcessing: 'auto' });
+    expect(squashed.messages[0]?.role).toBe('system');
+    expect(squashed.messages.slice(1).some((m) => m.role === 'system')).toBe(false);
+    expect(squashed.messages[squashed.messages.length - 1]).toEqual({ role: 'assistant', content: '<thinking>' });
+
+    // 落盘轻清洗保留美化标签，记忆清洗剥离思考与附属块
+    const rawReply = '<thinking>内部推演</thinking>\n<content>夜雨打窗。</content>\n<options>1. 推门</options><UpdateVariable>x=1</UpdateVariable>';
+    expect(scrubForStorage(rawReply)).toContain('<thinking>内部推演</thinking>');
+    expect(scrubForStorage(rawReply)).toContain('<options>1. 推门</options>');
+    expect(scrubForStorage(rawReply)).not.toContain('<UpdateVariable>');
+    expect(scrubBodyNotes(rawReply)).toBe('夜雨打窗。');
+
+    // ST 全兼容正则引擎（display vs prompt 双轨 + HTML/Script 检测）
+    const rxRes = runRegexScripts(
+      rawReply,
+      [
+        {
+          id: 'r1',
+          scriptName: '月相思维链',
+          findRegex: '/<thinking>([\\s\\S]*?)<\\/thinking>/g',
+          replaceString: '<style>.moon{color:gold}</style><details class="moon"><summary>思考</summary>$1</details>',
+          placement: [REGEX_PLACEMENT.AI_OUTPUT],
+          markdownOnly: true,
+          promptOnly: false,
+          disabled: false,
+        },
+        {
+          id: 'r2',
+          scriptName: '仅提示词去选项',
+          findRegex: '/<options>[\\s\\S]*?<\\/options>/g',
+          replaceString: '',
+          placement: [REGEX_PLACEMENT.AI_OUTPUT],
+          markdownOnly: false,
+          promptOnly: true,
+          disabled: false,
+        },
+      ],
+      { placement: REGEX_PLACEMENT.AI_OUTPUT, depth: 0, mode: 'display', user: '沈渡', char: '林晚' },
+    );
+    expect(rxRes.hasRichHtml).toBe(true);
+    expect(rxRes.hasStyle).toBe(true);
+    expect(rxRes.matchedScripts).toEqual(['月相思维链']);
+    expect(rxRes.output).toContain('<details class="moon">');
+    expect(rxRes.output).toContain('<options>1. 推门</options>');
+
+    // 代码围栏内的 HTML/CSS 必须被识别为富 HTML 并拆围栏直接渲染
+    const fencedHtml = '正文开头。\n```html\n<style>.card{color:red}</style><div class="card">状态卡片</div>\n```\n正文结尾。';
+    const richFence = detectRichHtml(fencedHtml);
+    expect(richFence.hasRichHtml).toBe(true);
+    expect(richFence.hasStyle).toBe(true);
+    expect(richFence.hasFencedHtml).toBe(true);
+    const unwrapped = unwrapFencedHtmlBlocks(fencedHtml);
+    expect(unwrapped.unwrappedCount).toBe(1);
+    expect(unwrapped.text).not.toContain('```html');
+    expect(unwrapped.text).toContain('<div class="card">状态卡片</div>');
   });
 });

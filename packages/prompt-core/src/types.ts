@@ -1,5 +1,14 @@
 export type PromptRole = 'system' | 'user' | 'assistant';
 
+export type PromptPostProcessingMode =
+  | 'auto'
+  | 'none'
+  | 'merge'
+  | 'semi'
+  | 'strict'
+  | 'single'
+  | 'noass';
+
 export interface PromptMessage {
   role: PromptRole;
   content: string;
@@ -114,6 +123,8 @@ export interface StPresetAssembleOptions {
   autoMuteConflicts?: boolean;
   /** 是否自动合并相邻同 role 消息（默认 false，保持玩家预设原始消息边界） */
   mergeAdjacentSameRole?: boolean;
+  /** 出站消息后处理模式（默认 'auto' 自动跟随预设的 squash_system_messages / custom_prompt_post_processing） */
+  postProcessing?: PromptPostProcessingMode;
   /** 可选自定义时间戳（方便单测稳定复现 {{time}}/{{date}}） */
   now?: Date;
 }

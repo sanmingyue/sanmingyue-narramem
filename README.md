@@ -2,7 +2,7 @@
 
 为 SillyTavern（v1.18+ / v1.19+）移植的双核插件，整合了独立界面、并发记忆、声明式变量状态栏、预设开关页与伪 IDE 写卡工具。
 
-[English](README.en.md) · [安装教程](docs/INSTALL_GUIDE.md) · [模块使用教程](docs/USER_GUIDE.md) · [写卡教程](docs/CARD_AUTHORING_GUIDE.md) · [LICENSE](LICENSE) · [NOTICE](NOTICE)
+[English](README.en.md) · [安装教程](docs/INSTALL_GUIDE.md) · [模块使用教程](docs/USER_GUIDE.md) · [写卡教程](docs/CARD_AUTHORING_GUIDE.md) · [正则与脚本扩展指南](docs/SCRIPT_AND_REGEX_GUIDE.md) · [LICENSE](LICENSE) · [NOTICE](NOTICE)
 
 > **署名说明**：本项目的「叙忆（Narramem）」记忆架构由 **三明月（sanmingyue）** 原创设计，插件与界面开源，引用或二次开发记忆结构请按 [LICENSE](LICENSE) 与 [NOTICE](NOTICE) 保留署名。
 
@@ -26,9 +26,10 @@
   - 正文流式输出与后台记忆更新分离，自动记录场景、时间线、角色状态、关系和变量。
   - 每轮保存完整快照（最多 60 轮），支持多版本切换、`退回此楼` 回滚和局部补算。
   - 支持用户画像（可手动修改锁定）、时间线压缩归档、定期整理与一键回滚。
-- **预设工作台**
-  - 直接读取 SillyTavern 的 `OpenAI Settings/*.json`，支持逐条开关条目、调整采样参数、查看提示词拼装预览。
-  - 内置一份默认 Agent 预设，可随时替换为你自己的任意预设。
+- **预设工作台、全量正则与脚本扩展中心**
+  - 直接读取 SillyTavern 的 `OpenAI Settings/*.json`，支持逐条开关条目、调整采样参数、控制出站消息打包（含 `NoAss` / `merge` / `semi` / `strict` / `single`）、自由开关回想工具（玩家预设默认关闭以保护尾部 Prefill 破限），并提供 0 消耗提示词拼装预览。
+  - 无损继承 SillyTavern 全局正则、当前预设正则与卡内正则，**严格仅在最新一楼启用隔离沙箱渲染**（自动拆开 ```` ```html ```` 等代码围栏直接出图，同时提供「显示代码 / 一键复制」），历史楼层自动回退清爽纯文本零卡顿。
+  - 提供独立 4 钩子脚本扩展中心（`outbound-messages` 服务端沙箱打包器 / `render-latest` 最新楼沙箱增强 / `pre-send` / `post-display`），方便预设作者无痛迁移自定义 NoAss 与交互逻辑，详见 [正则与脚本扩展指南](docs/SCRIPT_AND_REGEX_GUIDE.md)。
 - **变量与状态栏**
   - 通过 `变量.md` 声明数字、进度条、选项、列表、记录和人物花名册，由后台叙忆按规则更新。
   - 状态栏默认只挂在最新一楼末尾，手机端默认收起；也支持通过 `状态栏.html/css/js` 和 `window.酒馆` 沙箱接口做自定义面板。

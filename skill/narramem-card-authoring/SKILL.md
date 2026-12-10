@@ -101,3 +101,14 @@ type: 变量
 - [ ] 无死条目（非 `世界`/`变量`/`开场白`/`playable` 条目必须有 `always: true`、`tags` 或 `当:` 至少其一）
 - [ ] 零 MVU `<UpdateVariable>`、零 EJS `<% %>`、零 `TavernHelper` / `jQuery` 残留
 - [ ] 放入 `data/<user>/narramem/worlds/<卡名>/` 后，在叙忆「角色卡工坊」点一次「全卡体检」确认 **0 硬错**，并可点「同步到酒馆」或「导出 PNG」无损分享！
+
+---
+
+## 附：叙忆脚本扩展与正则规范（给需要定制 NoAss / 美化的预设或卡作者）
+
+叙忆提供独立的 **正则美化 + 4 钩子脚本扩展中心**（详见仓库 `docs/SCRIPT_AND_REGEX_GUIDE.md`）：
+- **角色卡局部正则**：可在卡目录放置 `正则.json`（标准 ST `RegexScript[]` 数组），最新一楼自动在隔离沙箱内渲染 HTML/CSS/SVG/JS（含自动拆开 ```` ```html ... ``` ```` 代码围栏），历史楼层自动回退纯净文本，**绝不要要求用正则去更新变量**（变量一律走 `变量.md` 与叙忆后台）。
+- **全局脚本 4 钩子**（`预设 → 脚本扩展`，保存在 `user-scripts.json`）：
+  1. `outbound-messages`：服务端 `node:vm` 隔离沙箱（200ms 超时、无 fs/网络权限），定义 `function transform(ctx)` 接收 `{ messages, model, presetName, user, char, tier, vars, sampling }`，返回重写后的 `messages` 或 `{ messages, stop }`（适合自定义 NoAss、ChatSquash、破限包装）；在「提示词预览」中 0 消耗实时生效。
+  2. `render-latest`：最新一楼 iframe 沙箱，可调用 `window.Narramem.send / setInput / toast / rawText / turn / user / char` 及 `window.triggerSlash('/send ...')`。
+  3. `pre-send` / `post-display`：定义 `function transform(text, ctx)` 做纯文本预处理/后处理。

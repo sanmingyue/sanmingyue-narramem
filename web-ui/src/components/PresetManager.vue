@@ -2,6 +2,8 @@
 import { computed, ref, watch } from 'vue';
 import { apiRequest } from '../api/client';
 import NmIcon from './NmIcon.vue';
+import RegexManager from './RegexManager.vue';
+import ScriptManager from './ScriptManager.vue';
 import NmAlert from './ui/NmAlert.vue';
 import NmPopconfirm from './ui/NmPopconfirm.vue';
 import NmTooltip from './ui/NmTooltip.vue';
@@ -35,19 +37,27 @@ const props = defineProps<{
   presets: PresetSummaryItem[];
   selectedPreset: string;
   hasActiveSave: boolean;
+  activeWorld?: string;
 }>();
 
 const emit = defineEmits<{
   (e: 'update:selectedPreset', name: string): void;
   (e: 'refresh-presets'): void;
+  (e: 'extensions-changed'): void;
+  (e: 'open-studio', worldName: string): void;
   (e: 'open-preview'): void;
   (e: 'toast', payload: { text: string; tone?: 'info' | 'success' | 'warning' }): void;
 }>();
 
+const activeSubTab = ref<'entries' | 'regex' | 'scripts'>('entries');
 const loading = ref(false);
 const saving = ref(false);
 const isBuiltin = ref(false);
 const entries = ref<PresetEntryRow[]>([]);
+const defaultPostProcessing = ref('none');
+const postProcessing = ref<'auto' | 'none' | 'merge' | 'semi' | 'strict' | 'single' | 'noass'>('auto');
+const enableRecallTools = ref(false);
+const presetRegexCount = ref(0);
 const defaultSampling = ref<Record<string, number>>({});
 const samplingDraft = ref<{
   temperature: number;
@@ -96,6 +106,10 @@ async function loadPresetDetail(name: string) {
     entries.value = res.entries || [];
     defaultSampling.value = res.defaultSampling || {};
     enabledOverrides.value = { ...(res.enabledOverrides || {}) };
+    defaultPostProcessing.value = String(res.defaultPostProcessing || 'none');
+    postProcessing.value = (res.postProcessing || 'auto') as any;
+    enableRecallTools.value = Boolean(res.enableRecallTools);
+    presetRegexCount.value = Number(res.presetRegexCount || 0);
     const merged = { ...(res.defaultSampling || {}), ...(res.samplingOverrides || {}) };
     samplingDraft.value = {
       temperature: Number(merged.temperature ?? 0.9),
@@ -148,10 +162,14 @@ async function saveSampling() {
   try {
     await apiRequest(`/st-presets/${encodeURIComponent(props.selectedPreset)}/overrides`, {
       method: 'PUT',
-      body: { samplingOverrides: samplingDraft.value },
+      body: {
+        samplingOverrides: samplingDraft.value,
+        postProcessing: postProcessing.value,
+        enableRecallTools: enableRecallTools.value,
+      },
     });
     emit('refresh-presets');
-    emit('toast', { text: '采样参数微调已保存', tone: 'success' });
+    emit('toast', { text: '采样参数与出站设置已保存', tone: 'success' });
   } catch (err: any) {
     emit('toast', { text: `保存失败：${err?.message || String(err)}`, tone: 'warning' });
   } finally {
@@ -234,6 +252,61 @@ watch(
         </div>
       </div>
 
+      <!-- 三大子工作区切换：预设条目 / 正则美化 / 脚本扩展 -->
+      <div class="flex flex-wrap items-center gap-1.5 p-1 rounded-xl border nm-surface w-fit text-xs" style="border-color: var(--border)">
+        <button
+          data-testid="preset-tab-entries"
+          class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg cursor-pointer transition"
+          :style="activeSubTab === 'entries' ? 'background: var(--accent-soft); color: var(--accent); font-weight: 600' : 'color: var(--fg-muted)'"
+          @click="activeSubTab = 'entries'"
+        >
+          <NmIcon name="layers" :size="13" />
+          <span>预设条目</span>
+        </button>
+        <button
+          data-testid="preset-tab-regex"
+          class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg cursor-pointer transition"
+          :style="activeSubTab === 'regex' ? 'background: var(--accent-soft); color: var(--accent); font-weight: 600' : 'color: var(--fg-muted)'"
+          @click="activeSubTab = 'regex'"
+        >
+          <NmIcon name="brush" :size="13" />
+          <span>正则美化</span>
+          <span v-if="presetRegexCount > 0" class="px-1.5 py-0.5 rounded-full text-[10px]" style="background: var(--bg-soft)">
+            +{{ presetRegexCount }}
+          </span>
+        </button>
+        <button
+          data-testid="preset-tab-scripts"
+          class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg cursor-pointer transition"
+          :style="activeSubTab === 'scripts' ? 'background: var(--accent-soft); color: var(--accent); font-weight: 600' : 'color: var(--fg-muted)'"
+          @click="activeSubTab = 'scripts'"
+        >
+          <NmIcon name="code" :size="13" />
+          <span>脚本扩展</span>
+        </button>
+      </div>
+
+      <!-- 子页签 2：正则美化 -->
+      <RegexManager
+        v-if="activeSubTab === 'regex'"
+        :selected-preset="selectedPreset"
+        :active-world="activeWorld"
+        @changed="emit('extensions-changed')"
+        @toast="emit('toast', $event)"
+      />
+
+      <!-- 子页签 3：叙忆脚本扩展位 -->
+      <ScriptManager
+        v-else-if="activeSubTab === 'scripts'"
+        :selected-preset="selectedPreset"
+        :active-world="activeWorld"
+        @changed="emit('extensions-changed')"
+        @open-studio="emit('open-studio', $event)"
+        @toast="emit('toast', $event)"
+      />
+
+      <!-- 子页签 1：预设条目与采样/出站打包 -->
+      <template v-else>
       <!-- 温和提示条 -->
       <NmAlert v-if="isBuiltin" tone="info" title="当前使用：叙忆内置 Agent 预设（三明月原著）">
         已专为叙忆三轨记忆与角色卡结构优化。你可以按需开关下方条目，也可以在右上角随时切换为你在原版酒馆安装的任意个人预设以将其完整替换。
@@ -413,6 +486,30 @@ watch(
                 <input v-model.number="samplingDraft.presence_penalty" type="number" min="-2" max="2" step="0.05" class="w-full nm-soft border rounded-lg px-2 py-1.5" />
               </label>
             </div>
+
+            <div class="pt-2 border-t space-y-2.5" style="border-color: var(--border)">
+              <div class="font-semibold" style="color: var(--fg-strong)">出站消息打包与工具</div>
+              <label class="block space-y-1">
+                <span style="color: var(--fg-muted)">消息后处理（破限 / NoAss）</span>
+                <select v-model="postProcessing" class="w-full nm-soft border rounded-lg px-2.5 py-1.5">
+                  <option value="auto">自动跟随预设（当前：{{ defaultPostProcessing }}）</option>
+                  <option value="none">不合并（保持原始消息段）</option>
+                  <option value="merge">合并相邻同角色（merge）</option>
+                  <option value="semi">半严格交替（semi / 压缩系统消息）</option>
+                  <option value="strict">严格交替（strict / 兼容 Gemini 与 Claude）</option>
+                  <option value="single">单消息合装（single）</option>
+                  <option value="noass">无 Assistant 模式（NoAss，保留末尾 Prefill）</option>
+                </select>
+              </label>
+
+              <label class="flex items-start gap-2 cursor-pointer">
+                <input v-model="enableRecallTools" type="checkbox" class="mt-0.5" />
+                <span class="leading-relaxed" style="color: var(--fg-muted)">
+                  <b :style="{ color: 'var(--fg)' }">启用叙忆回想工具（tools）</b><br />
+                  内置 Agent 预设默认开；玩家 ST 预设默认关，避免 `tools` 与末尾 `assistant` Prefill 破限冲突。
+                </span>
+              </label>
+            </div>
           </div>
 
           <button
@@ -422,14 +519,15 @@ watch(
             :disabled="saving"
             @click="saveSampling"
           >
-            {{ saving ? '保存中…' : '保存参数微调' }}
+            {{ saving ? '保存中…' : '保存参数与出站设置' }}
           </button>
 
           <p class="text-[11px] leading-relaxed" style="color: var(--fg-muted)">
-            说明：提示词条目开关点击即刻生效，采样参数点上方按钮保存。所有微调仅存储在叙忆插件目录，不影响你在原版 SillyTavern 中的预设原件。
+            说明：提示词条目开关点击即刻生效，采样与出站后处理点上方按钮保存。所有微调仅存储在叙忆插件目录，不影响你在原版 SillyTavern 中的预设原件。
           </p>
         </aside>
       </div>
+      </template>
     </div>
   </main>
 </template>

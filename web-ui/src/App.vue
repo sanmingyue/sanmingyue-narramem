@@ -16,6 +16,7 @@ import LifecycleDrawer from './components/LifecycleDrawer.vue';
 import NmIcon from './components/NmIcon.vue';
 import PresetManager, { type PresetSummaryItem } from './components/PresetManager.vue';
 import PromptPreviewModal from './components/PromptPreviewModal.vue';
+import RegexHtmlFrame from './components/RegexHtmlFrame.vue';
 import NmAlert from './components/ui/NmAlert.vue';
 import NmModal from './components/ui/NmModal.vue';
 import NmPopconfirm from './components/ui/NmPopconfirm.vue';
@@ -23,6 +24,13 @@ import NmToastHost, { type ToastItem } from './components/ui/NmToastHost.vue';
 import NmTooltip from './components/ui/NmTooltip.vue';
 import { audioEngine } from './utils/audio-engine';
 import { getCachedIllusBlob, makeIllusCacheKey, putCachedIllusBlob } from './utils/illus-db';
+import {
+  runDisplayRegexOnLatestTurn,
+  runPreSendUserScripts,
+  scrubHistoryForReading,
+  type FrontendRegexScript,
+  type FrontendUserScript,
+} from './utils/regex-runtime';
 import {
   hideStreamingBodySignals,
   renderStyledBlocks,
@@ -123,6 +131,11 @@ const renamingSaveId = ref('');
 const renameDraft = ref('');
 const stPresets = ref<PresetSummaryItem[]>([]);
 const engineInfo = ref<any>(null);
+const activeRegexScripts = ref<FrontendRegexScript[]>([]);
+const activeUserScripts = ref<FrontendUserScript[]>([]);
+const rawPlainViewTurn = ref<number | null>(null);
+const codeViewTurn = ref<number | null>(null);
+const codeViewTab = ref<'rendered' | 'raw'>('rendered');
 
 const currentSaveId = ref('');
 const saveConfig = ref<{ worldBook: string; userRole: string } | null>(null);
@@ -261,6 +274,91 @@ const visibleTurns = computed(() =>
 );
 const hiddenTurnCount = computed(() => Math.max(0, turns.value.length - visibleTurns.value.length));
 const presentNpcNames = computed(() => characters.value.filter((c) => c.present).map((c) => c.name));
+
+const latestTurnRegexView = computed(() => {
+  if (visibleTurns.value.length === 0) return null;
+  const last = visibleTurns.value[visibleTurns.value.length - 1]!;
+  const hasRenderScripts = activeUserScripts.value.some((s) => s.enabled && s.hook === 'render-latest' && s.code.trim());
+  const postDisplayScripts = activeUserScripts.value.filter((s) => s.enabled && s.hook === 'post-display');
+  const res = runDisplayRegexOnLatestTurn(last.body, activeRegexScripts.value, {
+    user: saveConfig.value?.userRole || '玩家',
+    char: presentNpcNames.value[0] || saveConfig.value?.worldBook || '角色',
+    depth: 0,
+    postDisplayScripts,
+  });
+  return {
+    turn: last.turn,
+    result: res,
+    useSandbox: res.hasRichHtml || hasRenderScripts,
+  };
+});
+
+function getTurnTextForProse(t: TurnItem, isLatest: boolean): string {
+  if (!isLatest) {
+    // 非最新楼层：永远只渲染纯净清洗后的文本，零重型正则与零样式卡顿
+    return scrubHistoryForReading(t.body);
+  }
+  const lv = latestTurnRegexView.value;
+  if (lv && lv.turn === t.turn && rawPlainViewTurn.value !== t.turn && lv.result.changed && !lv.useSandbox) {
+    return lv.result.output;
+  }
+  return scrubHistoryForReading(t.body);
+}
+
+function getLatestCodeSource(t: TurnItem): string {
+  const lv = latestTurnRegexView.value;
+  if (codeViewTab.value === 'rendered' && lv && lv.turn === t.turn && lv.result.output) {
+    return lv.result.output;
+  }
+  return t.body || '';
+}
+
+function toggleCodeView(turnNum: number) {
+  if (codeViewTurn.value === turnNum) {
+    codeViewTurn.value = null;
+  } else {
+    codeViewTurn.value = turnNum;
+    const lv = latestTurnRegexView.value;
+    codeViewTab.value = lv && lv.turn === turnNum && lv.result.changed ? 'rendered' : 'raw';
+  }
+}
+
+async function copyTurnCode(text: string) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+    showToast('已复制源码到剪贴板', 'success');
+  } catch {
+    showToast('复制失败，请手动选中复制', 'warning');
+  }
+}
+
+async function refreshExtensions() {
+  try {
+    const rxQs = new URLSearchParams();
+    if (selectedStPreset.value) rxQs.set('preset', selectedStPreset.value);
+    if (saveConfig.value?.worldBook) rxQs.set('world', saveConfig.value.worldBook);
+    const scQs = saveConfig.value?.worldBook ? `?world=${encodeURIComponent(saveConfig.value.worldBook)}` : '';
+    const [rxRes, scRes] = await Promise.all([
+      apiRequest<any>(`/extensions/regex?${rxQs.toString()}`).catch(() => ({ scripts: [] })),
+      apiRequest<any>(`/extensions/scripts${scQs}`).catch(() => ({ scripts: [] })),
+    ]);
+    activeRegexScripts.value = rxRes.scripts || [];
+    activeUserScripts.value = scRes.scripts || [];
+  } catch {
+    // ignore
+  }
+}
 
 const tailPanels = computed(() => cardFaces.value.filter((p) => p.spot === '正文尾' || !p.spot));
 const drawerPanels = computed(() => cardFaces.value.filter((p) => p.spot === '抽屉'));
@@ -461,6 +559,7 @@ async function refreshAll(autoOpenFirst = true) {
     if (autoOpenFirst && !isMobile.value && !currentSaveId.value && saves.value.length > 0) {
       await openSave(saves.value[0]!.saveId);
     }
+    void refreshExtensions();
   } catch (err: any) {
     errorBanner.value = `初始化失败：${err?.message || String(err)}`;
   }
@@ -469,6 +568,7 @@ async function refreshAll(autoOpenFirst = true) {
 function onSelectPreset(name: string) {
   selectedStPreset.value = name;
   localStorage.setItem('nm_selected_preset', name);
+  void refreshExtensions();
 }
 
 async function openSave(saveId: string, touch = true) {
@@ -504,6 +604,7 @@ async function openSave(saveId: string, touch = true) {
       .catch(() => {});
   }
   await drawerRef.value?.reload?.();
+  void refreshExtensions();
   await scrollToBottom();
 }
 
@@ -598,7 +699,14 @@ async function stopCurrentTurn() {
 
 async function sendTurn(opts: { text?: string; redo?: number; ask?: string; narr?: string } = {}) {
   if (!currentSaveId.value || isGenerating.value) return;
-  const text = (opts.text !== undefined ? opts.text : inputText.value).trim();
+  const rawInput = (opts.text !== undefined ? opts.text : inputText.value).trim();
+  const text = rawInput
+    ? runPreSendUserScripts(rawInput, activeUserScripts.value, {
+        user: saveConfig.value?.userRole || '玩家',
+        char: presentNpcNames.value[0] || saveConfig.value?.worldBook || '角色',
+        saveId: currentSaveId.value,
+      }).trim()
+    : '';
   if (!text && !opts.redo) return;
 
   isGenerating.value = true;
@@ -1528,41 +1636,195 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
                 <div v-else class="nm-prose">
-                  <div v-if="splitStampAndBody(t.body).stamp" class="nm-stamp">
-                    {{ splitStampAndBody(t.body).stamp }}
-                  </div>
-
-                  <template v-if="pickMode">
-                    <p v-for="(para, pi) in splitBodyParagraphs(hideStreamingBodySignals(splitStampAndBody(t.body).rest, bodyStyles))" :key="pi" class="mb-4">
-                      <span
-                        v-for="(sent, si) in splitParagraphSentences(para)"
-                        :key="si"
-                        class="cursor-pointer rounded px-0.5 hover:underline transition"
-                        :style="selectedQuote?.text === sent ? 'background: var(--accent); color: var(--accent-ink)' : ''"
-                        @click="selectedQuote = { turn: t.turn, text: sent }"
-                      >
-                        {{ sent }}
+                  <!-- 最新一楼正则美化隔离沙箱（严格仅渲染最新一楼，历史楼层自动回退纯净文本） -->
+                  <template
+                    v-if="
+                      tIdx === visibleTurns.length - 1 &&
+                      !isGenerating &&
+                      !pickMode &&
+                      latestTurnRegexView &&
+                      latestTurnRegexView.turn === t.turn &&
+                      latestTurnRegexView.useSandbox &&
+                      rawPlainViewTurn !== t.turn
+                    "
+                  >
+                    <div class="flex flex-wrap items-center justify-between gap-2 mb-2 text-[11px]" style="color: var(--fg-muted)">
+                      <span class="inline-flex items-center gap-1.5">
+                        <NmIcon name="brush" :size="12" style="color: var(--accent)" />
+                        <span>已启用沙箱渲染（仅最新一楼）</span>
                       </span>
-                    </p>
-                  </template>
-                  <template v-else>
-                    <div v-for="(blk, bi) in renderStyledBlocks(splitStampAndBody(t.body).rest, bodyStyles)" :key="bi" class="mb-4">
-                      <div v-if="blk.kind === 'bubble'" class="inline-block max-w-[85%] nm-soft border rounded-2xl px-3.5 py-2 text-sm">
-                        <div class="text-[11px] font-semibold mb-0.5" style="color: var(--accent)">{{ blk.speaker }}</div>
-                        <div class="whitespace-pre-wrap">{{ blk.text }}</div>
+                      <div class="flex items-center gap-1.5">
+                        <button
+                          data-testid="btn-regex-toggle-code"
+                          class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border cursor-pointer hover:opacity-85"
+                          :style="
+                            codeViewTurn === t.turn
+                              ? 'border-color: var(--accent-line); color: var(--accent); background: var(--accent-soft)'
+                              : 'border-color: var(--border); color: var(--fg-muted)'
+                          "
+                          @click="toggleCodeView(t.turn)"
+                        >
+                          <NmIcon name="code" :size="11" />
+                          <span>{{ codeViewTurn === t.turn ? '收起代码' : '显示代码' }}</span>
+                        </button>
+                        <button
+                          data-testid="btn-regex-toggle-plain"
+                          class="px-2 py-0.5 rounded-lg border cursor-pointer hover:opacity-85"
+                          style="border-color: var(--border); color: var(--fg-muted)"
+                          @click="rawPlainViewTurn = t.turn"
+                        >
+                          切换纯文本
+                        </button>
                       </div>
-                      <div v-else-if="blk.kind === 'mark'" class="nm-soft border-l-2 px-3 py-1.5 rounded-r text-xs" style="border-color: var(--accent)">
-                        <span class="font-semibold mr-1.5" style="color: var(--accent)">{{ blk.badge }}</span>
-                        <span>{{ blk.text }}</span>
-                      </div>
-                      <p v-else class="whitespace-pre-wrap">
-                        <template v-for="(tok, ti) in tokenizeProseInline(blk.text)" :key="ti">
-                          <span v-if="tok.kind === 'quote'" class="nm-quote">{{ tok.text }}</span>
-                          <em v-else-if="tok.kind === 'em'" class="italic opacity-90">{{ tok.text }}</em>
-                          <template v-else>{{ tok.text }}</template>
-                        </template>
-                      </p>
                     </div>
+                    <RegexHtmlFrame
+                      :turn="t.turn"
+                      :html-content="latestTurnRegexView.result.output"
+                      :raw-text="t.body"
+                      :user-role="saveConfig?.userRole || '玩家'"
+                      :char-name="presentNpcNames[0] || saveConfig?.worldBook || '角色'"
+                      :theme="theme"
+                      :font-size="fontSize"
+                      :line-height="lineHeight"
+                      :render-scripts="activeUserScripts"
+                      @send-text="sendTurn({ text: $event })"
+                      @set-input="inputText = $event"
+                      @toast="showToast($event, 'info')"
+                    />
+                    <!-- 可展开代码检视与一键复制（同时看渲染效果 + 方便写卡/调正则复制源码） -->
+                    <div
+                      v-if="codeViewTurn === t.turn"
+                      data-testid="turn-code-viewer"
+                      class="mt-3 nm-soft border rounded-xl overflow-hidden text-xs"
+                      style="border-color: var(--border)"
+                    >
+                      <div
+                        class="px-3 py-2 border-b flex flex-wrap items-center justify-between gap-2"
+                        style="border-color: var(--border); background: var(--bg-elev)"
+                      >
+                        <div class="flex items-center gap-1.5 text-[11px]">
+                          <button
+                            v-if="latestTurnRegexView.result.changed"
+                            class="px-2 py-0.5 rounded-md cursor-pointer"
+                            :style="codeViewTab === 'rendered' ? 'background: var(--accent-soft); color: var(--accent); font-weight: 600' : 'color: var(--fg-muted)'"
+                            @click="codeViewTab = 'rendered'"
+                          >
+                            正则渲染后源码
+                          </button>
+                          <button
+                            class="px-2 py-0.5 rounded-md cursor-pointer"
+                            :style="codeViewTab === 'raw' || !latestTurnRegexView.result.changed ? 'background: var(--accent-soft); color: var(--accent); font-weight: 600' : 'color: var(--fg-muted)'"
+                            @click="codeViewTab = 'raw'"
+                          >
+                            AI 原始输出
+                          </button>
+                        </div>
+                        <button
+                          data-testid="btn-copy-turn-code"
+                          class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border cursor-pointer text-[11px] font-medium"
+                          style="border-color: var(--accent-line); color: var(--accent)"
+                          @click="copyTurnCode(getLatestCodeSource(t))"
+                        >
+                          <NmIcon name="file" :size="11" />
+                          <span>复制代码</span>
+                        </button>
+                      </div>
+                      <pre
+                        class="p-3 overflow-x-auto max-h-80 text-[11.5px] leading-relaxed font-mono whitespace-pre-wrap break-all select-all"
+                        style="color: var(--fg)"
+                      >{{ getLatestCodeSource(t) }}</pre>
+                    </div>
+                  </template>
+
+                  <template v-else>
+                    <div
+                      v-if="
+                        tIdx === visibleTurns.length - 1 &&
+                        latestTurnRegexView &&
+                        latestTurnRegexView.turn === t.turn &&
+                        latestTurnRegexView.useSandbox &&
+                        rawPlainViewTurn === t.turn
+                      "
+                      class="flex justify-end items-center gap-1.5 mb-2 text-[11px]"
+                    >
+                      <button
+                        class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border cursor-pointer"
+                        style="border-color: var(--border); color: var(--fg-muted)"
+                        @click="toggleCodeView(t.turn)"
+                      >
+                        <NmIcon name="code" :size="11" />
+                        <span>{{ codeViewTurn === t.turn ? '收起代码' : '显示代码' }}</span>
+                      </button>
+                      <button
+                        class="px-2 py-0.5 rounded-lg border cursor-pointer"
+                        style="border-color: var(--accent-line); color: var(--accent)"
+                        @click="rawPlainViewTurn = null"
+                      >
+                        切回沙箱渲染视图
+                      </button>
+                    </div>
+
+                    <div
+                      v-if="tIdx === visibleTurns.length - 1 && codeViewTurn === t.turn"
+                      class="mb-3 nm-soft border rounded-xl overflow-hidden text-xs"
+                      style="border-color: var(--border)"
+                    >
+                      <div
+                        class="px-3 py-2 border-b flex items-center justify-between gap-2"
+                        style="border-color: var(--border); background: var(--bg-elev)"
+                      >
+                        <span class="text-[11px]" style="color: var(--fg-muted)">本楼源码</span>
+                        <button
+                          class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border cursor-pointer text-[11px]"
+                          style="border-color: var(--accent-line); color: var(--accent)"
+                          @click="copyTurnCode(getLatestCodeSource(t))"
+                        >
+                          <NmIcon name="file" :size="11" />
+                          <span>复制代码</span>
+                        </button>
+                      </div>
+                      <pre
+                        class="p-3 overflow-x-auto max-h-80 text-[11.5px] leading-relaxed font-mono whitespace-pre-wrap break-all select-all"
+                        style="color: var(--fg)"
+                      >{{ getLatestCodeSource(t) }}</pre>
+                    </div>
+
+                    <div v-if="splitStampAndBody(getTurnTextForProse(t, tIdx === visibleTurns.length - 1)).stamp" class="nm-stamp">
+                      {{ splitStampAndBody(getTurnTextForProse(t, tIdx === visibleTurns.length - 1)).stamp }}
+                    </div>
+
+                    <template v-if="pickMode">
+                      <p v-for="(para, pi) in splitBodyParagraphs(hideStreamingBodySignals(splitStampAndBody(getTurnTextForProse(t, tIdx === visibleTurns.length - 1)).rest, bodyStyles))" :key="pi" class="mb-4">
+                        <span
+                          v-for="(sent, si) in splitParagraphSentences(para)"
+                          :key="si"
+                          class="cursor-pointer rounded px-0.5 hover:underline transition"
+                          :style="selectedQuote?.text === sent ? 'background: var(--accent); color: var(--accent-ink)' : ''"
+                          @click="selectedQuote = { turn: t.turn, text: sent }"
+                        >
+                          {{ sent }}
+                        </span>
+                      </p>
+                    </template>
+                    <template v-else>
+                      <div v-for="(blk, bi) in renderStyledBlocks(splitStampAndBody(getTurnTextForProse(t, tIdx === visibleTurns.length - 1)).rest, bodyStyles)" :key="bi" class="mb-4">
+                        <div v-if="blk.kind === 'bubble'" class="inline-block max-w-[85%] nm-soft border rounded-2xl px-3.5 py-2 text-sm">
+                          <div class="text-[11px] font-semibold mb-0.5" style="color: var(--accent)">{{ blk.speaker }}</div>
+                          <div class="whitespace-pre-wrap">{{ blk.text }}</div>
+                        </div>
+                        <div v-else-if="blk.kind === 'mark'" class="nm-soft border-l-2 px-3 py-1.5 rounded-r text-xs" style="border-color: var(--accent)">
+                          <span class="font-semibold mr-1.5" style="color: var(--accent)">{{ blk.badge }}</span>
+                          <span>{{ blk.text }}</span>
+                        </div>
+                        <p v-else class="whitespace-pre-wrap">
+                          <template v-for="(tok, ti) in tokenizeProseInline(blk.text)" :key="ti">
+                            <span v-if="tok.kind === 'quote'" class="nm-quote">{{ tok.text }}</span>
+                            <em v-else-if="tok.kind === 'em'" class="italic opacity-90">{{ tok.text }}</em>
+                            <template v-else>{{ tok.text }}</template>
+                          </template>
+                        </p>
+                      </div>
+                    </template>
                   </template>
                 </div>
 
@@ -1872,14 +2134,17 @@ onBeforeUnmount(() => {
         @toggle-favorite="toggleWorldFavorite"
       />
 
-      <!-- ==================== 视图 3：酒馆式「预设」独立管理页 ==================== -->
+      <!-- ==================== 视图 3：酒馆式「预设 / 正则 / 脚本」工作台 ==================== -->
       <PresetManager
         v-else-if="nav === 'presets'"
         :presets="stPresets"
         :selected-preset="selectedStPreset"
         :has-active-save="Boolean(currentSaveId)"
+        :active-world="saveConfig?.worldBook || ''"
         @update:selected-preset="onSelectPreset"
         @refresh-presets="refreshAll(false)"
+        @extensions-changed="refreshExtensions"
+        @open-studio="openStudioPage($event)"
         @open-preview="showPromptPreview = true"
         @toast="({ text, tone }) => showToast(text, tone || 'info')"
       />

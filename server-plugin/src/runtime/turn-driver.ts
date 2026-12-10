@@ -30,9 +30,14 @@ import {
   OAI_BODY_TOOL_NAME,
   packOaiPseudoJson,
   pickRelevantMemories,
+  REGEX_PLACEMENT,
+  runRegexScripts,
   scrubBodyNotes,
+  scrubForStorage,
+  type ManagedRegexScript,
   type NarramemFeedSlots,
   type PromptMessage,
+  type PromptPostProcessingMode,
   type RecentTurn,
   type StPresetJson,
 } from '@narramem/prompt-core';
@@ -51,6 +56,8 @@ import type { AgentTarget, ChatMessage, SamplingParams, ToolDef } from '../gatew
 import { renderDreamForWriter } from '../lifecycle/dream.js';
 import { readCardMeta, readSaveConfig, scanWorldCardFiles } from '../world/world-service.js';
 import { RunBuffer } from './run-buffer.js';
+import { collectManagedRegexScripts, readUserScripts } from './extensions-store.js';
+import { runOutboundMessageScripts } from './outbound-script-runner.js';
 import { landAll, readPresentNames, readSceneMeta, readSceneNow } from './scribe-lander.js';
 import {
   appendLedger,
@@ -78,12 +85,17 @@ import {
 
 export interface PresetRuntimeConfig {
   mode: 'st-preset' | 'narramem-native';
+  presetName?: string;
   stPreset?: StPresetJson;
   mutedIdentifiers?: string[];
   unmutedIdentifiers?: string[];
   enabledOverrides?: Record<string, boolean>;
   samplingOverrides?: Record<string, number | string>;
   autoMuteConflicts?: boolean;
+  /** 出站消息后处理模式（默认 auto 跟随预设 squash_system_messages / custom_prompt_post_processing） */
+  postProcessing?: PromptPostProcessingMode;
+  /** 是否挂载叙忆回想工具（内置 Agent 预设默认开，玩家 ST 预设默认关以防破坏尾部 assistant Prefill 破限） */
+  enableRecallTools?: boolean;
   /** 叙忆原生模式是否启用 OAI 伪 JSON 壳与 turn_body 工具 */
   usePseudoJson?: boolean;
   useTurnBodyTool?: boolean;
@@ -126,12 +138,40 @@ const DEFAULT_SCRIBE_SYSTEM = `你是叙忆（Narramem）的后台客观记录�
 - 【角色·角色真实姓名】（例：【角色·林晚】，只写角色名本身，不要写“名：”前缀）此刻 / 对他 / 放不下 / 已经答过 / 这轮怎么表达 / 关系网 / 记忆速查 / 记忆详细
 - 【新出场】新出现的未建卡人物`;
 
-async function readRecentTurns(saveDir: string, currentTurn: number, keep = 2): Promise<RecentTurn[]> {
+async function readRecentTurns(
+  saveDir: string,
+  currentTurn: number,
+  keep = 2,
+  promptRegex: ManagedRegexScript[] = [],
+  macros: { user?: string; char?: string } = {},
+): Promise<RecentTurn[]> {
   const nums = (await listTurnNumbers(saveDir)).filter((n) => n < currentTurn).slice(-keep);
   const out: RecentTurn[] = [];
-  for (const n of nums) {
-    const u = (await readTextSafe(turnInputPath(saveDir, n))).trim();
-    const a = (await readTextSafe(turnBodyPath(saveDir, n))).trim();
+  for (let i = 0; i < nums.length; i++) {
+    const n = nums[i]!;
+    const depthFromEnd = nums.length - i;
+    const rawU = (await readTextSafe(turnInputPath(saveDir, n))).trim();
+    const rawA = (await readTextSafe(turnBodyPath(saveDir, n))).trim();
+    const u =
+      promptRegex.length > 0 && rawU
+        ? runRegexScripts(rawU, promptRegex, {
+            placement: REGEX_PLACEMENT.USER_INPUT,
+            depth: depthFromEnd,
+            user: macros.user,
+            char: macros.char,
+            mode: 'prompt',
+          }).output.trim()
+        : rawU;
+    let a = rawA ? scrubBodyNotes(rawA) : '';
+    if (promptRegex.length > 0 && a) {
+      a = runRegexScripts(a, promptRegex, {
+        placement: REGEX_PLACEMENT.AI_OUTPUT,
+        depth: depthFromEnd,
+        user: macros.user,
+        char: macros.char,
+        mode: 'prompt',
+      }).output.trim();
+    }
     if (u || a) out.push({ userInput: u, assistantBody: a });
   }
   return out;
@@ -382,9 +422,11 @@ export class TurnOrchestrator {
     scribeTargetOverride?: Omit<AgentTarget, 'agentId'>;
   }): Promise<{ landed: string[]; failedSlices: string[] }> {
     const isPartialRetry = Boolean(opts.onlySliceNames && opts.onlySliceNames.length > 0);
-    const bodyText = await readTextSafe(turnBodyPath(opts.saveDir, opts.turn));
+    const rawBodyText = await readTextSafe(turnBodyPath(opts.saveDir, opts.turn));
+    const bodyText = scrubBodyNotes(rawBodyText) || rawBodyText;
     const inputText = await readTextSafe(turnInputPath(opts.saveDir, opts.turn));
-    const prevBodyText = opts.turn > 1 ? await readTextSafe(turnBodyPath(opts.saveDir, opts.turn - 1)) : '';
+    const rawPrevBody = opts.turn > 1 ? await readTextSafe(turnBodyPath(opts.saveDir, opts.turn - 1)) : '';
+    const prevBodyText = rawPrevBody ? scrubBodyNotes(rawPrevBody) || rawPrevBody : '';
 
     // 拍干净快照（仅非局部补算时拍摄，防止覆盖干净态）
     if (!isPartialRetry) {
@@ -622,19 +664,43 @@ export class TurnOrchestrator {
       });
 
       const presetCfg = params.presetConfig || { mode: 'narramem-native' };
-      const recentTurns = await readRecentTurns(saveDir, turn, presetCfg.recentTurnsKeep ?? 2);
+      const managedRegex = await collectManagedRegexScripts({
+        userRoot: params.userNarramemRoot,
+        userDirs: params.userDirs,
+        preset: presetCfg.stPreset,
+        presetName: presetCfg.presetName,
+        worldDir,
+        worldName: cfg.worldBook,
+      }).catch(() => []);
+      const macros = { user: cfg.userRole, char: feed.presentNames[0] || cfg.worldBook };
+      const recentTurns = await readRecentTurns(saveDir, turn, presetCfg.recentTurnsKeep ?? 2, managedRegex, macros);
+      const effectiveUserInput =
+        managedRegex.length > 0
+          ? runRegexScripts(inputText, managedRegex, {
+              placement: REGEX_PLACEMENT.USER_INPUT,
+              depth: 0,
+              user: macros.user,
+              char: macros.char,
+              mode: 'prompt',
+            }).output.trim() || inputText
+          : inputText;
       const slots: NarramemFeedSlots = {
         worldStaticPrefix: feed.worldStaticPrefix,
         personaWithDream: feed.personaWithDream,
         recentTurns,
         dynamicSituationFeed: feed.dynamicFeed,
-        currentUserInput: inputText,
-        macros: { user: cfg.userRole, char: feed.presentNames[0] || cfg.worldBook },
+        currentUserInput: effectiveUserInput,
+        macros,
       };
 
       let messages: ChatMessage[];
       let sampling: SamplingParams | undefined;
-      let tools: ToolDef[] | undefined = buildRecallTools();
+      // 玩家 ST 预设默认不强塞 tools（防破坏尾部 assistant Prefill 破限），仅内置 Agent 预设或显式开启时挂载
+      const useTools =
+        presetCfg.mode === 'st-preset'
+          ? presetCfg.enableRecallTools === true
+          : presetCfg.enableRecallTools !== false;
+      let tools: ToolDef[] | undefined = useTools ? buildRecallTools() : undefined;
       let deliverToolName: string | undefined;
 
       if (presetCfg.mode === 'st-preset' && presetCfg.stPreset) {
@@ -644,11 +710,12 @@ export class TurnOrchestrator {
           enabledOverrides: presetCfg.enabledOverrides,
           samplingOverrides: presetCfg.samplingOverrides as any,
           autoMuteConflicts: presetCfg.autoMuteConflicts,
+          postProcessing: presetCfg.postProcessing || 'auto',
         });
         messages = assembled.messages;
         sampling = assembled.sampling;
         if (presetCfg.useTurnBodyTool) {
-          tools = [...tools, ...buildOaiBodyTool()];
+          tools = [...(tools || []), ...buildOaiBodyTool()];
           deliverToolName = OAI_BODY_TOOL_NAME;
         }
       } else {
@@ -658,12 +725,35 @@ export class TurnOrchestrator {
             ...(t.userInput ? [{ role: 'user' as const, content: t.userInput }] : []),
             ...(t.assistantBody ? [{ role: 'assistant' as const, content: t.assistantBody }] : []),
           ]),
-          { role: 'user', content: `${feed.dynamicFeed}\n\n${inputText}` },
+          { role: 'user', content: `${feed.dynamicFeed}\n\n${effectiveUserInput}` },
         ];
         messages = presetCfg.usePseudoJson ? packOaiPseudoJson(rawMsgs, 'writer') : rawMsgs;
         if (presetCfg.useTurnBodyTool) {
-          tools = [...tools, ...buildOaiBodyTool()];
+          tools = [...(tools || []), ...buildOaiBodyTool()];
           deliverToolName = OAI_BODY_TOOL_NAME;
+        }
+      }
+
+      // 4b. 执行用户启用的 `outbound-messages` 沙箱脚本（允许预设作者编写自定义 NoAss / ChatSquash / 破限包装）
+      const userScripts = await readUserScripts(params.userNarramemRoot).catch(() => []);
+      if (userScripts.some((s) => s.enabled && s.hook === 'outbound-messages')) {
+        const curVarsObj = await readJsonSafe<Record<string, unknown>>(path.join(saveDir, '变量.json'), {});
+        const outRun = runOutboundMessageScripts(userScripts, {
+          messages: messages.map((m) => ({
+            role: (m.role === 'system' || m.role === 'assistant' ? m.role : 'user') as PromptMessage['role'],
+            content: typeof m.content === 'string' ? m.content : '',
+          })),
+          model: params.writerTargetOverride?.model || '',
+          presetName: presetCfg.presetName || '',
+          user: macros.user,
+          char: macros.char,
+          tier,
+          vars: curVarsObj,
+          sampling: (sampling || {}) as Record<string, unknown>,
+        });
+        messages = outRun.messages;
+        if (outRun.stop && outRun.stop.length > 0) {
+          sampling = { ...(sampling || {}), stop: outRun.stop } as SamplingParams;
         }
       }
 
@@ -712,7 +802,9 @@ export class TurnOrchestrator {
         else if (ev.type === 'error') run.push({ type: 'error', message: ev.text });
         else if (ev.type === 'result') {
           const extracted = extractOaiBody(ev.rawContent, ev.toolCalls);
-          resultBody = scrubBodyNotes(extracted.body);
+          // 落盘保留原始美化标签（<thinking>/<details>/剧情选项/剧场），供前端最新一楼跑玩家全量正则；
+          // 喂叙忆后台和下轮历史时才走 scrubBodyNotes 清洗。
+          resultBody = scrubForStorage(extracted.body);
           stopDiagnosis = ev.stopDiagnosis || (extracted.truncated ? '正文截断在半截' : '');
           elapsedMs = ev.elapsedMs;
           usedModel = ev.model;
@@ -941,6 +1033,7 @@ export class TurnOrchestrator {
    */
   async previewPrompt(params: {
     userNarramemRoot: string;
+    userDirs?: StUserDirectories;
     saveId: string;
     inputText?: string;
     tier?: number;
@@ -964,6 +1057,8 @@ export class TurnOrchestrator {
     macroVarsResolved: Record<string, string>;
     injectedSlots: { worldStatic: boolean; persona: boolean; history: boolean; dynamicFeed: boolean };
     sampling?: Record<string, unknown>;
+    appliedOutboundScripts?: string[];
+    outboundScriptErrors?: Array<{ name: string; error: string }>;
   }> {
     const saveDir = path.join(params.userNarramemRoot, 'saves', params.saveId);
     const cfg = await readSaveConfig(saveDir);
@@ -981,15 +1076,56 @@ export class TurnOrchestrator {
       tier,
     });
     const presetCfg = params.presetConfig || { mode: 'narramem-native' };
-    const recentTurns = await readRecentTurns(saveDir, turn, presetCfg.recentTurnsKeep ?? 2);
+    const managedRegex = await collectManagedRegexScripts({
+      userRoot: params.userNarramemRoot,
+      userDirs: params.userDirs,
+      preset: presetCfg.stPreset,
+      presetName: presetCfg.presetName,
+      worldDir,
+      worldName: cfg.worldBook,
+    }).catch(() => []);
+    const macros = { user: cfg.userRole, char: feed.presentNames[0] || cfg.worldBook };
+    const recentTurns = await readRecentTurns(saveDir, turn, presetCfg.recentTurnsKeep ?? 2, managedRegex, macros);
+    const effectiveUserInput =
+      managedRegex.length > 0
+        ? runRegexScripts(inputText, managedRegex, {
+            placement: REGEX_PLACEMENT.USER_INPUT,
+            depth: 0,
+            user: macros.user,
+            char: macros.char,
+            mode: 'prompt',
+          }).output.trim() || inputText
+        : inputText;
     const slots: NarramemFeedSlots = {
       worldStaticPrefix: feed.worldStaticPrefix,
       personaWithDream: feed.personaWithDream,
       recentTurns,
       dynamicSituationFeed: feed.dynamicFeed,
-      currentUserInput: inputText,
-      macros: { user: cfg.userRole, char: feed.presentNames[0] || cfg.worldBook },
+      currentUserInput: effectiveUserInput,
+      macros,
     };
+
+    const userScripts = await readUserScripts(params.userNarramemRoot).catch(() => []);
+    const hasOutboundScripts = userScripts.some((s) => s.enabled && s.hook === 'outbound-messages');
+    const curVarsObj = hasOutboundScripts
+      ? await readJsonSafe<Record<string, unknown>>(path.join(saveDir, '变量.json'), {})
+      : {};
+
+    const toSegments = (msgs: PromptMessage[], sourceLabel: string) =>
+      msgs.map((m, index) => {
+        const chars = m.content.length;
+        const estTokens = Math.max(1, Math.ceil(chars / 1.8));
+        const oneLine = m.content.replace(/\s+/g, ' ').trim();
+        return {
+          index,
+          role: m.role,
+          source: sourceLabel,
+          label: `${sourceLabel} #${index + 1} (${m.role})`,
+          chars,
+          estTokens,
+          preview: oneLine.length > 140 ? `${oneLine.slice(0, 140)}…` : oneLine,
+        };
+      });
 
     if (presetCfg.mode === 'st-preset' && presetCfg.stPreset) {
       const assembled = assembleWithStPreset(presetCfg.stPreset, slots, {
@@ -998,33 +1134,66 @@ export class TurnOrchestrator {
         enabledOverrides: presetCfg.enabledOverrides,
         samplingOverrides: presetCfg.samplingOverrides as any,
         autoMuteConflicts: presetCfg.autoMuteConflicts,
+        postProcessing: presetCfg.postProcessing || 'auto',
       });
-      const totalChars = assembled.segments.reduce((s, x) => s + x.chars, 0);
-      const estTokens = assembled.segments.reduce((s, x) => s + x.estTokens, 0);
+      let finalMsgs = assembled.messages;
+      let segments: Array<{
+        index: number;
+        role: string;
+        source: string;
+        label: string;
+        chars: number;
+        estTokens: number;
+        preview: string;
+      }> = assembled.segments;
+      let appliedOutboundScripts: string[] = [];
+      let outboundScriptErrors: Array<{ name: string; error: string }> = [];
+      if (hasOutboundScripts) {
+        const outRun = runOutboundMessageScripts(userScripts, {
+          messages: finalMsgs,
+          model: '',
+          presetName: presetCfg.presetName || '',
+          user: macros.user,
+          char: macros.char,
+          tier,
+          vars: curVarsObj,
+          sampling: (assembled.sampling || {}) as Record<string, unknown>,
+        });
+        appliedOutboundScripts = outRun.appliedScripts;
+        outboundScriptErrors = outRun.errors;
+        if (appliedOutboundScripts.length > 0) {
+          finalMsgs = outRun.messages;
+          segments = toSegments(finalMsgs, `出站脚本(${appliedOutboundScripts.join('+')})`);
+        }
+      }
+      const totalChars = segments.reduce((s, x) => s + x.chars, 0);
+      const estTokens = segments.reduce((s, x) => s + x.estTokens, 0);
       return {
         mode: 'st-preset',
-        totalMessages: assembled.messages.length,
+        totalMessages: finalMsgs.length,
         totalChars,
         estTokens,
-        segments: assembled.segments,
+        segments,
         conflicts: assembled.conflicts,
         autoMutedIdentifiers: assembled.autoMutedIdentifiers,
         macroVarsResolved: assembled.macroVarsResolved,
         injectedSlots: assembled.injectedSlots,
         sampling: assembled.sampling as Record<string, unknown>,
+        appliedOutboundScripts,
+        outboundScriptErrors,
       };
     }
 
     const rawSegments = [
-      { role: 'system', source: 'narramem-static', label: '叙忆原生规则 + 静态世界观 + 身份与梦呓', content: `${DEFAULT_WRITER_SYSTEM}\n\n${feed.worldStaticPrefix}\n\n${feed.personaWithDream}` },
+      { role: 'system' as const, source: 'narramem-static', label: '叙忆原生规则 + 静态世界观 + 身份与梦呓', content: `${DEFAULT_WRITER_SYSTEM}\n\n${feed.worldStaticPrefix}\n\n${feed.personaWithDream}` },
       ...recentTurns.flatMap((t, idx) => [
-        ...(t.userInput ? [{ role: 'user', source: 'narramem-history', label: `近期对话 #${idx + 1}（玩家）`, content: t.userInput }] : []),
-        ...(t.assistantBody ? [{ role: 'assistant', source: 'narramem-history', label: `近期对话 #${idx + 1}（正文）`, content: t.assistantBody }] : []),
+        ...(t.userInput ? [{ role: 'user' as const, source: 'narramem-history', label: `近期对话 #${idx + 1}（玩家）`, content: t.userInput }] : []),
+        ...(t.assistantBody ? [{ role: 'assistant' as const, source: 'narramem-history', label: `近期对话 #${idx + 1}（正文）`, content: t.assistantBody }] : []),
       ]),
-      { role: 'user', source: 'narramem-dynamic', label: '叙忆动态喂料 <本局>', content: feed.dynamicFeed },
-      { role: 'user', source: 'user-input', label: '本轮用户输入', content: inputText },
+      { role: 'user' as const, source: 'narramem-dynamic', label: '叙忆动态喂料 <本局>', content: feed.dynamicFeed },
+      { role: 'user' as const, source: 'user-input', label: '本轮用户输入', content: effectiveUserInput },
     ];
-    const segments = rawSegments.map((m, index) => {
+    let segments = rawSegments.map((m, index) => {
       const chars = m.content.length;
       const estTokens = Math.max(1, Math.ceil(chars / 1.8));
       const oneLine = m.content.replace(/\s+/g, ' ').trim();
@@ -1038,6 +1207,25 @@ export class TurnOrchestrator {
         preview: oneLine.length > 140 ? `${oneLine.slice(0, 140)}…` : oneLine,
       };
     });
+    let appliedOutboundScripts: string[] = [];
+    let outboundScriptErrors: Array<{ name: string; error: string }> = [];
+    if (hasOutboundScripts) {
+      const outRun = runOutboundMessageScripts(userScripts, {
+        messages: rawSegments.map((m) => ({ role: m.role, content: m.content })),
+        model: '',
+        presetName: presetCfg.presetName || '',
+        user: macros.user,
+        char: macros.char,
+        tier,
+        vars: curVarsObj,
+        sampling: {},
+      });
+      appliedOutboundScripts = outRun.appliedScripts;
+      outboundScriptErrors = outRun.errors;
+      if (appliedOutboundScripts.length > 0) {
+        segments = toSegments(outRun.messages, `出站脚本(${appliedOutboundScripts.join('+')})`);
+      }
+    }
     return {
       mode: 'narramem-native',
       totalMessages: segments.length,
@@ -1048,6 +1236,8 @@ export class TurnOrchestrator {
       autoMutedIdentifiers: [],
       macroVarsResolved: {},
       injectedSlots: { worldStatic: true, persona: true, history: true, dynamicFeed: true },
+      appliedOutboundScripts,
+      outboundScriptErrors,
     };
   }
 }

@@ -2,7 +2,7 @@
 
 A reversible dual-core plugin for SillyTavern (v1.18+ / v1.19+) combining a dedicated UI, concurrent memory runtime, declarative variable status bars, a preset workbench, and a Pseudo-IDE card studio.
 
-[简体中文](README.md) · [Install Guide](docs/INSTALL_GUIDE.md) · [User Guide (ZH)](docs/USER_GUIDE.md) · [Card Authoring Guide](docs/CARD_AUTHORING_GUIDE.en.md) · [LICENSE](LICENSE) · [NOTICE](NOTICE)
+[简体中文](README.md) · [Install Guide](docs/INSTALL_GUIDE.md) · [User Guide (ZH)](docs/USER_GUIDE.md) · [Card Authoring Guide](docs/CARD_AUTHORING_GUIDE.en.md) · [Script & Regex Guide (ZH)](docs/SCRIPT_AND_REGEX_GUIDE.md) · [LICENSE](LICENSE) · [NOTICE](NOTICE)
 
 > **Attribution**: The Narramem (叙忆) memory architecture was designed by **三明月 (sanmingyue)**. The plugin framework and UI are open-source; please retain attribution per [LICENSE](LICENSE) and [NOTICE](NOTICE) when referencing or building upon the memory architecture.
 
@@ -26,9 +26,10 @@ Narramem brings a standalone narrative-and-memory engine into SillyTavern as a s
   - Separates prose streaming from background memory updates (scene, timeline, character state, relationships, and variables).
   - Keeps 60-turn exact state snapshots for multi-version switching, turn rewind, and partial repair.
   - Includes an editable User Profile memory, timeline archival compression, and periodic tidy with rollback.
-- **Preset Workbench**
-  - Reads `OpenAI Settings/*.json` directly with per-entry ON/OFF toggles, sampling adjustments, and a prompt assembly preview modal.
-  - Ships with a default built-in Agent preset that can be replaced with any preset of your choice.
+- **Preset Workbench, Full ST Regex & Script Hub**
+  - Reads `OpenAI Settings/*.json` directly with per-entry ON/OFF toggles, sampling overrides, outbound message post-processing (`auto` / `none` / `merge` / `semi` / `strict` / `single` / `noass`), per-preset tool toggle (default OFF for player ST presets to preserve trailing assistant prefills), and a 0-token prompt preview modal.
+  - Inherits SillyTavern global, preset, and card-local regex scripts non-destructively; renders rich HTML/CSS/SVG/script blocks (including unwrapped fenced ```` ```html ```` blocks) strictly on the **latest turn only** inside an isolated sandbox iframe with a one-click **Show Code / Copy Code** viewer, while keeping older turns fast clean prose.
+  - Ships a clean 4-hook Script Hub (`outbound-messages` isolated Node VM packer, `render-latest`, `pre-send`, `post-display`) so preset authors can build custom NoAss/wrapping or interactive enhancements without DOM parasitism.
 - **Declarative Variables & Status Bars**
   - Define numbers, progress bars, enums, lists, records, and character rosters in `变量.md`.
   - Mounts status bars only at the bottom of the latest turn (auto-collapsed on mobile); supports optional custom HTML/CSS/JS panels via the isolated `window.Narramem` / `window.酒馆` sandbox bridge.

@@ -8,6 +8,10 @@ import {
   detectPresetConflicts,
   extractSamplingFromStPreset,
   inspectPresetEntries,
+  REGEX_PLACEMENT,
+  resolveEffectivePostProcessing,
+  runRegexScripts,
+  type PromptPostProcessingMode,
   type StPresetJson,
 } from '@narramem/prompt-core';
 import { splitFront } from '@narramem/world-core';
@@ -16,6 +20,18 @@ import { getUserHandle, getUserNarramemRoot, sanitizeSegment, type StRequestLike
 import { exists, readJsonSafe, readTextSafe, writeAtomic, writeJsonAtomic } from '../kernel/storage-adapter.js';
 import { bootstrapSave, listWorlds, readCardMeta, readSaveConfig, scanWorldCardFiles } from '../world/world-service.js';
 import { importPngBufferSmart, listStLibraryCards, stLibraryPngFileName } from '../studio/st-library-sync.js';
+import {
+  addOrImportCustomRegex,
+  collectManagedRegexScripts,
+  createOrImportUserScripts,
+  deleteCustomRegex,
+  deleteUserScript,
+  extractLegacyPresetHelperScripts,
+  readUserScripts,
+  setRegexOverride,
+  updateCustomRegex,
+  updateUserScript,
+} from './extensions-store.js';
 import {
   readPlayActivity,
   removeSaveActivity,
@@ -46,6 +62,8 @@ async function resolveStPresetsDir(stReq: StRequestLike): Promise<string> {
 interface SavedPresetOverride {
   enabledOverrides?: Record<string, boolean>;
   samplingOverrides?: Record<string, number | string>;
+  postProcessing?: PromptPostProcessingMode;
+  enableRecallTools?: boolean;
 }
 
 async function readAllPresetOverrides(userRoot: string): Promise<Record<string, SavedPresetOverride>> {
@@ -528,15 +546,23 @@ export function registerRuntimeRoutes(
         enabledOverrides: ov.enabledOverrides,
         autoMuteConflicts: true,
       });
+      const isBuiltinPreset = name === BUILTIN_AGENT_PRESET_ID;
+      const defaultPost = resolveEffectivePostProcessing(preset, 'auto', false);
       res.json({
         ok: true,
         name,
-        isBuiltin: name === BUILTIN_AGENT_PRESET_ID,
+        isBuiltin: isBuiltinPreset,
         entries: inspected.entries,
         conflicts: inspected.conflicts,
         defaultSampling: inspected.defaultSampling,
         samplingOverrides: ov.samplingOverrides || {},
         enabledOverrides: ov.enabledOverrides || {},
+        defaultPostProcessing: defaultPost.mode,
+        postProcessing: ov.postProcessing || 'auto',
+        enableRecallTools: ov.enableRecallTools !== undefined ? ov.enableRecallTools : isBuiltinPreset,
+        presetRegexCount: Array.isArray((preset as any)?.extensions?.regex_scripts)
+          ? (preset as any).extensions.regex_scripts.length
+          : 0,
       });
     } catch (err: any) {
       res.status(500).json({ ok: false, message: err?.message || String(err) });
@@ -556,6 +582,16 @@ export function registerRuntimeRoutes(
           req.body?.enabledOverrides !== undefined ? req.body.enabledOverrides : prev.enabledOverrides || {},
         samplingOverrides:
           req.body?.samplingOverrides !== undefined ? req.body.samplingOverrides : prev.samplingOverrides || {},
+        ...(req.body?.postProcessing !== undefined
+          ? { postProcessing: req.body.postProcessing }
+          : prev.postProcessing
+            ? { postProcessing: prev.postProcessing }
+            : {}),
+        ...(req.body?.enableRecallTools !== undefined
+          ? { enableRecallTools: Boolean(req.body.enableRecallTools) }
+          : prev.enableRecallTools !== undefined
+            ? { enableRecallTools: prev.enableRecallTools }
+            : {}),
       };
       allOverrides[name] = next;
       await writeAllPresetOverrides(userRoot, allOverrides);
@@ -594,14 +630,23 @@ export function registerRuntimeRoutes(
       if (loaded) {
         const allOv = await readAllPresetOverrides(root);
         const ov = allOv[presetName] || {};
+        const isBuiltinPreset = presetName === BUILTIN_AGENT_PRESET_ID;
         presetConfig = {
           mode: 'st-preset',
+          presetName,
           stPreset: loaded,
           mutedIdentifiers: Array.isArray(body.mutedIdentifiers) ? body.mutedIdentifiers : [],
           unmutedIdentifiers: Array.isArray(body.unmutedIdentifiers) ? body.unmutedIdentifiers : [],
           enabledOverrides: { ...(ov.enabledOverrides || {}), ...(body.enabledOverrides || {}) },
           samplingOverrides: { ...(ov.samplingOverrides || {}), ...(body.samplingOverrides || {}) },
           autoMuteConflicts: body.autoMuteConflicts !== false,
+          postProcessing: body.postProcessing || ov.postProcessing || 'auto',
+          enableRecallTools:
+            body.enableRecallTools !== undefined
+              ? Boolean(body.enableRecallTools)
+              : ov.enableRecallTools !== undefined
+                ? ov.enableRecallTools
+                : isBuiltinPreset,
           recentTurnsKeep: Number(body.recentTurnsKeep || 2),
         };
       }
@@ -664,18 +709,27 @@ export function registerRuntimeRoutes(
           const ov = allOv[presetName] || {};
           presetConfig = {
             mode: 'st-preset',
+            presetName,
             stPreset: loaded,
             mutedIdentifiers: Array.isArray(body.mutedIdentifiers) ? body.mutedIdentifiers : [],
             unmutedIdentifiers: Array.isArray(body.unmutedIdentifiers) ? body.unmutedIdentifiers : [],
             enabledOverrides: { ...(ov.enabledOverrides || {}), ...(body.enabledOverrides || {}) },
             samplingOverrides: { ...(ov.samplingOverrides || {}), ...(body.samplingOverrides || {}) },
             autoMuteConflicts: body.autoMuteConflicts !== false,
+            postProcessing: (body.postProcessing || ov.postProcessing || 'auto') as PromptPostProcessingMode,
+            enableRecallTools:
+              typeof body.enableRecallTools === 'boolean'
+                ? body.enableRecallTools
+                : typeof ov.enableRecallTools === 'boolean'
+                  ? ov.enableRecallTools
+                  : presetName === BUILTIN_AGENT_PRESET_ID,
             recentTurnsKeep: Number(body.recentTurnsKeep || 2),
           };
         }
       }
       const preview = await orchestrator.previewPrompt({
         userNarramemRoot: root,
+        userDirs: stReq.user?.directories,
         saveId,
         inputText: body.text ? String(body.text) : undefined,
         tier: Number(body.tier || 1),
@@ -892,6 +946,201 @@ export function registerRuntimeRoutes(
         req.body?.worldName ? String(req.body.worldName) : undefined,
       );
       res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  // ============================================================================
+  // 13. 正则美化与叙忆用户脚本管理接口（完全开放 ST 正则能力 + 叙忆专属脚本位置）
+  // ============================================================================
+
+  // 13a. 获取当前生效的全部正则列表（ST 全局 + 叙忆自建 + 当前预设 + 当前卡局部）
+  router.get('/extensions/regex', async (req: Request, res: Response) => {
+    try {
+      const stReq = req as unknown as StRequestLike;
+      const root = getUserNarramemRoot(stReq, opts.dataRoot);
+      const presetName = String(req.query.preset || '');
+      const worldName = String(req.query.world || '');
+      const preset = presetName ? await loadStPresetByName(stReq, presetName) : undefined;
+      const worldDir = worldName ? path.join(root, 'worlds', sanitizeSegment(worldName, 60)) : undefined;
+      const scripts = await collectManagedRegexScripts({
+        userRoot: root,
+        userDirs: stReq.user?.directories,
+        preset,
+        presetName: presetName || undefined,
+        worldDir,
+        worldName: worldName || undefined,
+      });
+      res.json({ ok: true, scripts });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  // 13b. 无损开关任意来源的正则（ST 原配置文件零改动）
+  router.put('/extensions/regex/override', async (req: Request, res: Response) => {
+    try {
+      const root = getUserNarramemRoot(req as unknown as StRequestLike, opts.dataRoot);
+      const source = String(req.body?.source || '') as any;
+      const id = String(req.body?.id || '');
+      if (!source || !id) {
+        res.status(400).json({ ok: false, message: '缺少 source 或 id' });
+        return;
+      }
+      const enabled = req.body?.enabled === null ? null : Boolean(req.body?.enabled);
+      const overrides = await setRegexOverride(root, source, id, enabled);
+      res.json({ ok: true, overrides });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  // 13c. 新建或批量导入 ST 格式正则 JSON 到叙忆自建正则库
+  router.post('/extensions/regex/custom', async (req: Request, res: Response) => {
+    try {
+      const root = getUserNarramemRoot(req as unknown as StRequestLike, opts.dataRoot);
+      const payload = req.body?.scripts ?? req.body;
+      const result = await addOrImportCustomRegex(root, payload);
+      if (result.added.length === 0) {
+        res.status(400).json({ ok: false, message: '未识别到有效的 ST 正则对象（必须包含 findRegex）' });
+        return;
+      }
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  router.put('/extensions/regex/custom/:id', async (req: Request, res: Response) => {
+    try {
+      const root = getUserNarramemRoot(req as unknown as StRequestLike, opts.dataRoot);
+      const updated = await updateCustomRegex(root, String(req.params.id || ''), req.body || {});
+      if (!updated) {
+        res.status(404).json({ ok: false, message: '未找到该自建正则或格式无效' });
+        return;
+      }
+      res.json({ ok: true, script: updated });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  router.delete('/extensions/regex/custom/:id', async (req: Request, res: Response) => {
+    try {
+      const root = getUserNarramemRoot(req as unknown as StRequestLike, opts.dataRoot);
+      const deleted = await deleteCustomRegex(root, String(req.params.id || ''));
+      res.json({ ok: true, deleted });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  // 13d. 正则实时演练测试盒（0 消耗）
+  router.post('/extensions/regex/test', async (req: Request, res: Response) => {
+    try {
+      const stReq = req as unknown as StRequestLike;
+      const root = getUserNarramemRoot(stReq, opts.dataRoot);
+      const presetName = String(req.body?.preset || '');
+      const worldName = String(req.body?.world || '');
+      const preset = presetName ? await loadStPresetByName(stReq, presetName) : undefined;
+      const worldDir = worldName ? path.join(root, 'worlds', sanitizeSegment(worldName, 60)) : undefined;
+      const scripts = await collectManagedRegexScripts({
+        userRoot: root,
+        userDirs: stReq.user?.directories,
+        preset,
+        presetName: presetName || undefined,
+        worldDir,
+        worldName: worldName || undefined,
+      });
+      const result = runRegexScripts(String(req.body?.text || ''), scripts, {
+        placement: Number(req.body?.placement || REGEX_PLACEMENT.AI_OUTPUT),
+        depth: Number(req.body?.depth ?? 0),
+        user: String(req.body?.user || '玩家'),
+        char: String(req.body?.char || '角色'),
+        mode: req.body?.mode === 'prompt' ? 'prompt' : 'display',
+      });
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  // 13e. 叙忆用户脚本管理（全局脚本 + 当前卡自带脚本/面板透视）
+  router.get('/extensions/scripts', async (req: Request, res: Response) => {
+    try {
+      const stReq = req as unknown as StRequestLike;
+      const root = getUserNarramemRoot(stReq, opts.dataRoot);
+      const scripts = await readUserScripts(root);
+      const worldName = String(req.query.world || '');
+      const presetName = String(req.query.preset || '');
+      const preset = presetName ? await loadStPresetByName(stReq, presetName) : undefined;
+      const legacyPresetScripts = extractLegacyPresetHelperScripts(preset);
+      let cardScripts: Array<{ name: string; kind: string; detail: string }> = [];
+      if (worldName) {
+        const worldDir = path.join(root, 'worlds', sanitizeSegment(worldName, 60));
+        if (await exists(worldDir)) {
+          const cards = await scanWorldCardFiles(worldDir);
+          const varCard = cards.find((c) => c.type === '变量');
+          if (varCard) {
+            const schema = parseVarDecl(await readTextSafe(path.join(worldDir, varCard.relPath)));
+            for (const p of schema.panels || []) {
+              cardScripts.push({
+                name: p.name || '状态栏面板',
+                kind: `卡面板（${p.spot || '正文尾'}）`,
+                detail: [p.htmlFile, p.cssFile, p.jsFile].filter(Boolean).join(' · ') || '内联声明',
+              });
+            }
+          }
+          const cardMeta = await readCardMeta(worldDir);
+          if (Array.isArray(cardMeta['正文样式']) && cardMeta['正文样式'].length > 0) {
+            cardScripts.push({
+              name: '正文样式规则',
+              kind: '卡内置行规则',
+              detail: `${cardMeta['正文样式'].length} 条（气泡 / 标记 / 信号切变量）`,
+            });
+          }
+        }
+      }
+      res.json({ ok: true, scripts, cardScripts, legacyPresetScripts });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  router.post('/extensions/scripts', async (req: Request, res: Response) => {
+    try {
+      const root = getUserNarramemRoot(req as unknown as StRequestLike, opts.dataRoot);
+      const result = await createOrImportUserScripts(root, req.body?.scripts ?? req.body);
+      if (result.added.length === 0) {
+        res.status(400).json({ ok: false, message: '请提供脚本名称或代码内容' });
+        return;
+      }
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  router.put('/extensions/scripts/:id', async (req: Request, res: Response) => {
+    try {
+      const root = getUserNarramemRoot(req as unknown as StRequestLike, opts.dataRoot);
+      const updated = await updateUserScript(root, String(req.params.id || ''), req.body || {});
+      if (!updated) {
+        res.status(404).json({ ok: false, message: '未找到该脚本' });
+        return;
+      }
+      res.json({ ok: true, script: updated });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  router.delete('/extensions/scripts/:id', async (req: Request, res: Response) => {
+    try {
+      const root = getUserNarramemRoot(req as unknown as StRequestLike, opts.dataRoot);
+      const deleted = await deleteUserScript(root, String(req.params.id || ''));
+      res.json({ ok: true, deleted });
     } catch (err: any) {
       res.status(400).json({ ok: false, message: err?.message || String(err) });
     }

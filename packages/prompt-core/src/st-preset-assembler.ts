@@ -4,6 +4,7 @@ import type {
   NarramemFeedSlots,
   PresetConflict,
   PromptMessage,
+  PromptPostProcessingMode,
   PromptRole,
   PromptSegmentInfo,
   PromptSegmentSource,
@@ -623,18 +624,24 @@ export function assembleWithStPreset(
     injectedSlots.history = true;
   }
 
-  const finalMerged: TaggedMessage[] = opts.mergeAdjacentSameRole
-    ? finalTagged.reduce<TaggedMessage[]>((acc, m) => {
-        const prev = acc[acc.length - 1];
-        if (prev && prev.role === m.role) {
-          prev.content = `${prev.content}\n\n${m.content}`;
-          prev.label = `${prev.label} + ${m.label}`;
-        } else {
-          acc.push({ ...m });
-        }
-        return acc;
-      }, [])
-    : finalTagged;
+  // 若预设配置了全局 assistant_prefill 且末尾尚未有 assistant 预填，则补上
+  const rawPrefill = typeof preset.assistant_prefill === 'string' ? preset.assistant_prefill : '';
+  if (rawPrefill.trim() && finalTagged[finalTagged.length - 1]?.role !== 'assistant') {
+    const resolvedPrefill = expandBasicMacros(rawPrefill, macroCtx).trim();
+    if (resolvedPrefill) {
+      finalTagged.push({
+        role: 'assistant',
+        content: resolvedPrefill,
+        source: 'st-preset',
+        label: '预设 Assistant Prefill',
+      });
+    }
+  }
+
+  // 解析生效的后处理模式（不改变叙忆槽位与喂料，只在出站前按 ST 规范打包 messages）
+  const requestedMode: PromptPostProcessingMode = opts.postProcessing || 'auto';
+  const resolvedPost = resolveEffectivePostProcessing(preset, requestedMode, Boolean(opts.mergeAdjacentSameRole));
+  const finalMerged = applyOutboundPostProcessing(finalTagged, resolvedPost);
 
   const messages: PromptMessage[] = finalMerged.map((m) => ({ role: m.role, content: m.content }));
   const segments: PromptSegmentInfo[] = finalMerged.map((m, index) => ({
@@ -658,4 +665,156 @@ export function assembleWithStPreset(
     usedEntriesCount,
     mutedCount,
   };
+}
+
+function mergeSameRole(list: TaggedMessage[]): TaggedMessage[] {
+  return list.reduce<TaggedMessage[]>((acc, m) => {
+    const prev = acc[acc.length - 1];
+    if (prev && prev.role === m.role) {
+      prev.content = `${prev.content}\n\n${m.content}`;
+      prev.label = `${prev.label} + ${m.label}`;
+    } else {
+      acc.push({ ...m });
+    }
+    return acc;
+  }, []);
+}
+
+export function resolveEffectivePostProcessing(
+  preset: StPresetJson,
+  requested: PromptPostProcessingMode = 'auto',
+  legacyMergeAdjacent = false,
+): { mode: Exclude<PromptPostProcessingMode, 'auto'>; squashSystem: boolean } {
+  const squashFlag = Boolean(preset.squash_system_messages);
+  if (requested !== 'auto') {
+    return {
+      mode: requested,
+      squashSystem: requested === 'semi' || requested === 'strict' || requested === 'single' || requested === 'noass' || squashFlag,
+    };
+  }
+  const raw = String(preset.custom_prompt_post_processing || '').trim().toLowerCase();
+  if (raw === 'single') return { mode: 'single', squashSystem: true };
+  if (raw === 'strict' || raw === 'strict_tools') return { mode: 'strict', squashSystem: true };
+  if (raw === 'semi' || raw === 'semi_tools') return { mode: 'semi', squashSystem: true };
+  if (raw === 'merge' || raw === 'merge_tools') return { mode: 'merge', squashSystem: squashFlag };
+  if (squashFlag) return { mode: 'semi', squashSystem: true };
+  if (legacyMergeAdjacent) return { mode: 'merge', squashSystem: false };
+  return { mode: 'none', squashSystem: false };
+}
+
+function applyOutboundPostProcessing(
+  rawList: TaggedMessage[],
+  cfg: { mode: Exclude<PromptPostProcessingMode, 'auto'>; squashSystem: boolean },
+): TaggedMessage[] {
+  if (rawList.length === 0) return [];
+  if (cfg.mode === 'none' && !cfg.squashSystem) return rawList;
+
+  // 1. NoAss 模式：保留头部 system，把中间全部消息（含历史 assistant）压成 user，末尾若为预设 assistant Prefill 则完整保留
+  if (cfg.mode === 'noass') {
+    const leadingSys: TaggedMessage[] = [];
+    let i = 0;
+    while (i < rawList.length && rawList[i]!.role === 'system') {
+      leadingSys.push(rawList[i]!);
+      i++;
+    }
+    let rest = rawList.slice(i);
+    let trailingPrefill: TaggedMessage | null = null;
+    const last = rest[rest.length - 1];
+    if (last && last.role === 'assistant' && (last.source === 'st-preset' || last.source === 'st-inchat')) {
+      trailingPrefill = last;
+      rest = rest.slice(0, -1);
+    }
+    const out: TaggedMessage[] = [];
+    if (leadingSys.length > 0) {
+      out.push({
+        role: 'system',
+        content: leadingSys.map((x) => x.content).join('\n\n'),
+        source: leadingSys[0]!.source,
+        label: leadingSys.map((x) => x.label).join(' + '),
+      });
+    }
+    if (rest.length > 0) {
+      const folded = rest
+        .map((m) => (m.role === 'assistant' ? `[Assistant]\n${m.content}` : m.content))
+        .join('\n\n');
+      out.push({
+        role: 'user',
+        content: folded,
+        source: 'narramem-dynamic',
+        label: 'NoAss 合装正文与上下文',
+      });
+    }
+    if (trailingPrefill) out.push(trailingPrefill);
+    return out;
+  }
+
+  // 2. single 模式：保留首条 system，将其余全部压成一条 user（保留末尾预设 assistant prefill）
+  if (cfg.mode === 'single') {
+    const leadingSys: TaggedMessage[] = [];
+    let i = 0;
+    while (i < rawList.length && rawList[i]!.role === 'system') {
+      leadingSys.push(rawList[i]!);
+      i++;
+    }
+    let rest = rawList.slice(i);
+    let trailingPrefill: TaggedMessage | null = null;
+    const last = rest[rest.length - 1];
+    if (last && last.role === 'assistant' && (last.source === 'st-preset' || last.source === 'st-inchat')) {
+      trailingPrefill = last;
+      rest = rest.slice(0, -1);
+    }
+    const out: TaggedMessage[] = [];
+    if (leadingSys.length > 0) {
+      out.push({
+        role: 'system',
+        content: leadingSys.map((x) => x.content).join('\n\n'),
+        source: leadingSys[0]!.source,
+        label: leadingSys.map((x) => x.label).join(' + '),
+      });
+    }
+    if (rest.length > 0) {
+      out.push({
+        role: 'user',
+        content: rest.map((m) => m.content).join('\n\n'),
+        source: 'narramem-dynamic',
+        label: '单消息合装',
+      });
+    }
+    if (trailingPrefill) out.push(trailingPrefill);
+    return out;
+  }
+
+  // 3. squashSystem：把非开头的 system 转为 user，防止 Claude/Gemini 多 system 降权或 400
+  let list = rawList.map((m) => ({ ...m }));
+  if (cfg.squashSystem) {
+    let seenNonSystem = false;
+    list = list.map((m) => {
+      if (m.role === 'system') {
+        if (seenNonSystem) return { ...m, role: 'user' as const };
+        return m;
+      }
+      seenNonSystem = true;
+      return m;
+    });
+  }
+
+  // 4. merge / semi / strict 合并相邻同 role
+  if (cfg.mode === 'merge' || cfg.mode === 'semi' || cfg.mode === 'strict') {
+    list = mergeSameRole(list);
+  }
+
+  // 5. strict：保证首条非 system 消息为 user
+  if (cfg.mode === 'strict') {
+    const firstNonSysIdx = list.findIndex((m) => m.role !== 'system');
+    if (firstNonSysIdx >= 0 && list[firstNonSysIdx]!.role === 'assistant') {
+      list.splice(firstNonSysIdx, 0, {
+        role: 'user',
+        content: '[Start]',
+        source: 'st-preset',
+        label: '严格交替起始位',
+      });
+    }
+  }
+
+  return list;
 }

@@ -97,6 +97,24 @@ watch(
           </div>
         </div>
 
+        <div v-if="report.appliedOutboundScripts?.length > 0" class="nm-soft border rounded-xl p-3 space-y-1">
+          <div class="font-semibold flex items-center gap-1.5" style="color: var(--ok)">
+            <NmIcon name="code" :size="14" />
+            <span>已应用出站脚本（outbound-messages）：{{ report.appliedOutboundScripts.join(' → ') }}</span>
+          </div>
+          <div class="text-[11px]" style="color: var(--fg-muted)">下方展示的即是经出站脚本重写后、实际发给模型 API 的最终消息数组。</div>
+        </div>
+
+        <div v-if="report.outboundScriptErrors?.length > 0" class="nm-soft border rounded-xl p-3 space-y-1" style="border-color: var(--danger)">
+          <div class="font-semibold flex items-center gap-1.5" style="color: var(--danger)">
+            <NmIcon name="alert" :size="14" />
+            <span>出站脚本运行告警（已自动回退上一版消息，不影响发稿）：</span>
+          </div>
+          <div v-for="er in report.outboundScriptErrors" :key="er.name" class="text-[11px] font-mono">
+            {{ er.name }}：{{ er.error }}
+          </div>
+        </div>
+
         <div v-if="report.conflicts?.length > 0" class="nm-soft border rounded-xl p-3 space-y-2">
           <div class="font-semibold flex items-center gap-1.5" style="color: var(--accent)">
             <NmIcon name="shield" :size="14" />
