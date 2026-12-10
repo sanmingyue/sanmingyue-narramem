@@ -27,16 +27,215 @@ function buildHeaders(target: AgentTarget): Record<string, string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
-  if (target.apiKey) {
+  if (target.isAnthropic) {
+    if (target.apiKey) headers['x-api-key'] = target.apiKey;
+    headers['anthropic-version'] = '2023-06-01';
+  } else if (target.apiKey) {
     headers['Authorization'] = `Bearer ${target.apiKey}`;
   }
   return headers;
 }
 
-function normalizeBaseChatUrl(baseUrl: string): string {
+function normalizeBaseChatUrl(baseUrl: string, isAnthropic = false): string {
   const clean = baseUrl.replace(/\/+$/, '');
+  if (isAnthropic) {
+    if (clean.endsWith('/messages')) return clean;
+    if (clean.endsWith('/v1')) return `${clean}/messages`;
+    return `${clean}/v1/messages`;
+  }
   if (clean.endsWith('/chat/completions')) return clean;
   return `${clean}/chat/completions`;
+}
+
+/**
+ * 原生 Anthropic Messages API 转换（1:1 承接新酒馆 engine_oai.py）：
+ * system 提取到顶层并挂 ephemeral 缓存点；相邻同角色消息合并；工具循环内完整透传 tool_use / tool_result。
+ */
+export function buildAnthropicPayload(
+  target: AgentTarget,
+  messages: ChatMessage[],
+  opts: RunAgentOptions,
+): Record<string, unknown> {
+  const systemParts: string[] = [];
+  const outMsgs: Array<{ role: 'user' | 'assistant'; content: any[] }> = [];
+
+  const pushBlocks = (role: 'user' | 'assistant', blocks: any[]) => {
+    const clean = blocks.filter((b) => b.type !== 'text' || String(b.text || '').trim().length > 0);
+    if (clean.length === 0) return;
+    const prev = outMsgs[outMsgs.length - 1];
+    if (prev && prev.role === role) {
+      prev.content.push(...clean);
+    } else {
+      outMsgs.push({ role, content: clean });
+    }
+  };
+
+  for (const m of messages) {
+    if (m.role === 'system') {
+      if (String(m.content || '').trim()) systemParts.push(String(m.content));
+    } else if (m.role === 'user') {
+      pushBlocks('user', [{ type: 'text', text: String(m.content || '') }]);
+    } else if (m.role === 'assistant') {
+      if (Array.isArray(m._anthropicBlocks) && m._anthropicBlocks.length > 0) {
+        pushBlocks('assistant', m._anthropicBlocks);
+        continue;
+      }
+      const blocks: any[] = [];
+      if (String(m.content || '').trim()) {
+        blocks.push({ type: 'text', text: String(m.content) });
+      }
+      for (const tc of m.tool_calls || []) {
+        let inputObj: Record<string, unknown> = {};
+        try {
+          const parsed = JSON.parse(tc.function.arguments || '{}');
+          if (parsed && typeof parsed === 'object') inputObj = parsed;
+        } catch {
+          inputObj = {};
+        }
+        blocks.push({
+          type: 'tool_use',
+          id: tc.id || `toolu_${Math.random().toString(36).slice(2, 10)}`,
+          name: tc.function.name,
+          input: inputObj,
+        });
+      }
+      pushBlocks('assistant', blocks);
+    } else if (m.role === 'tool') {
+      pushBlocks('user', [
+        {
+          type: 'tool_result',
+          tool_use_id: m.tool_call_id || 'toolu_unknown',
+          content: String(m.content || '（空）'),
+        },
+      ]);
+    }
+  }
+
+  if (outMsgs.length === 0 || outMsgs[0]!.role !== 'user') {
+    outMsgs.unshift({ role: 'user', content: [{ type: 'text', text: '（开始）' }] });
+  }
+
+  const s = opts.sampling || {};
+  const payload: Record<string, unknown> = {
+    model: target.model,
+    max_tokens: typeof s.max_tokens === 'number' && s.max_tokens > 0 ? s.max_tokens : 8192,
+    messages: outMsgs,
+    stream: true,
+  };
+  if (systemParts.length > 0) {
+    payload.system = [
+      {
+        type: 'text',
+        text: systemParts.join('\n\n'),
+        cache_control: { type: 'ephemeral' },
+      },
+    ];
+  }
+  if (typeof s.temperature === 'number') payload.temperature = s.temperature;
+  if (typeof s.top_p === 'number') payload.top_p = s.top_p;
+  if (typeof s.top_k === 'number') payload.top_k = s.top_k;
+  if (Array.isArray(s.stop) && s.stop.length > 0) payload.stop_sequences = s.stop;
+  if (opts.tools && opts.tools.length > 0) {
+    payload.tools = opts.tools.map((t) => ({
+      name: t.function.name,
+      description: t.function.description || '',
+      input_schema: t.function.parameters || { type: 'object', properties: {} },
+    }));
+  }
+  return payload;
+}
+
+async function consumeAnthropicSse(
+  body: ReadableStream<Uint8Array>,
+  cbs: { onThink?: (text: string) => void; onDelta?: (text: string) => void },
+): Promise<{
+  content: string;
+  toolCalls: ToolCall[];
+  finishReason: string;
+  usage: TokenUsage;
+  streamError?: string;
+}> {
+  const reader = body.getReader();
+  const dec = new TextDecoder('utf-8');
+  let buf = '';
+  let content = '';
+  let finishReason = '';
+  let streamError: string | undefined;
+  const usage: TokenUsage = { prompt_tokens: 0, completion_tokens: 0 };
+  const toolAcc = new Map<number, { id: string; name: string; args: string }>();
+
+  const handleLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) return;
+    const raw = trimmed.slice(5).trim();
+    if (!raw || raw === '[DONE]') return;
+    let ev: any;
+    try {
+      ev = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (ev.type === 'error') {
+      streamError = ev.error?.message || JSON.stringify(ev.error || ev);
+      return;
+    }
+    if (ev.type === 'message_start' && ev.message?.usage) {
+      usage.prompt_tokens += Number(ev.message.usage.input_tokens || 0);
+      if (typeof ev.message.usage.cache_read_input_tokens === 'number') {
+        usage.cache_read_tokens = (usage.cache_read_tokens || 0) + ev.message.usage.cache_read_input_tokens;
+      }
+      return;
+    }
+    if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use') {
+      const idx = Number(ev.index ?? toolAcc.size);
+      toolAcc.set(idx, {
+        id: String(ev.content_block.id || `toolu_${idx}`),
+        name: String(ev.content_block.name || ''),
+        args: '',
+      });
+      return;
+    }
+    if (ev.type === 'content_block_delta' && ev.delta) {
+      if (ev.delta.type === 'text_delta' && typeof ev.delta.text === 'string') {
+        content += ev.delta.text;
+        cbs.onDelta?.(ev.delta.text);
+      } else if (ev.delta.type === 'thinking_delta' && typeof ev.delta.thinking === 'string') {
+        cbs.onThink?.(ev.delta.thinking);
+      } else if (ev.delta.type === 'input_json_delta' && typeof ev.delta.partial_json === 'string') {
+        const idx = Number(ev.index ?? 0);
+        const cur = toolAcc.get(idx);
+        if (cur) cur.args += ev.delta.partial_json;
+      }
+      return;
+    }
+    if (ev.type === 'message_delta') {
+      if (ev.delta?.stop_reason) finishReason = String(ev.delta.stop_reason);
+      if (ev.usage?.output_tokens) usage.completion_tokens += Number(ev.usage.output_tokens || 0);
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let nl = buf.indexOf('\n');
+    while (nl >= 0) {
+      handleLine(buf.slice(0, nl));
+      buf = buf.slice(nl + 1);
+      nl = buf.indexOf('\n');
+    }
+  }
+  if (buf.trim()) handleLine(buf);
+
+  const toolCalls: ToolCall[] = [...toolAcc.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, v]) => ({
+      id: v.id,
+      type: 'function',
+      function: { name: v.name, arguments: v.args || '{}' },
+    }));
+
+  return { content, toolCalls, finishReason, usage, streamError };
 }
 
 function buildOpenAiPayload(
@@ -83,8 +282,11 @@ function buildOpenAiPayload(
 }
 
 async function fetchModelsFromTarget(target: AgentTarget): Promise<Array<{ id: string; name: string }>> {
-  const clean = target.baseUrl.replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
-  const url = `${clean}/models`;
+  const clean = target.baseUrl
+    .replace(/\/+$/, '')
+    .replace(/\/chat\/completions$/, '')
+    .replace(/\/messages$/, '');
+  const url = target.isAnthropic && !clean.endsWith('/v1') ? `${clean}/v1/models` : `${clean}/models`;
   const res = await fetch(url, {
     method: 'GET',
     headers: buildHeaders(target),
@@ -103,6 +305,34 @@ async function fetchModelsFromTarget(target: AgentTarget): Promise<Array<{ id: s
     })
     .filter((x: any): x is { id: string; name: string } => Boolean(x))
     .sort((a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id));
+}
+
+export async function testTargetConnection(target: AgentTarget): Promise<{
+  ok: boolean;
+  ms: number;
+  count: number;
+  models: Array<{ id: string; name: string }>;
+  error?: string;
+}> {
+  const t0 = Date.now();
+  if (!target.baseUrl) {
+    return { ok: false, ms: 0, count: 0, models: [], error: '未配置接口地址（Base URL）' };
+  }
+  if (!target.apiKey && !target.isLocal) {
+    return { ok: false, ms: 0, count: 0, models: [], error: '缺少 API Key' };
+  }
+  try {
+    const models = await fetchModelsFromTarget(target);
+    return { ok: true, ms: Date.now() - t0, count: models.length, models };
+  } catch (err: any) {
+    return {
+      ok: false,
+      ms: Date.now() - t0,
+      count: 0,
+      models: [],
+      error: err?.message || String(err),
+    };
+  }
 }
 
 export { fetchModelsFromTarget };
@@ -151,10 +381,12 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<GatewayEv
     let lastHttpErr = '';
     let lastHttpStatus = 0;
 
-    // 最多 2 次能力自适配重试（仅针对 400 reasoning_effort / stream_options）
+    // 最多 2 次能力自适配重试（仅针对 OAI 400 reasoning_effort / stream_options）
     for (let compatTry = 0; compatTry < 3; compatTry++) {
-      const payload = buildOpenAiPayload(target, conversation, roundOpts);
-      const url = normalizeBaseChatUrl(target.baseUrl);
+      const payload = target.isAnthropic
+        ? buildAnthropicPayload(target, conversation, roundOpts)
+        : buildOpenAiPayload(target, conversation, roundOpts);
+      const url = normalizeBaseChatUrl(target.baseUrl, target.isAnthropic);
       try {
         response = await fetch(url, {
           method: 'POST',
@@ -175,7 +407,7 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<GatewayEv
       lastHttpStatus = response.status;
       lastHttpErr = (await response.text().catch(() => '')).slice(0, 400);
 
-      if (response.status === 400) {
+      if (!target.isAnthropic && response.status === 400) {
         const lower = lastHttpErr.toLowerCase();
         if (lower.includes('reasoning_effort') && !noReasoningEffortSet.has(capKey)) {
           noReasoningEffortSet.add(capKey);
@@ -204,11 +436,16 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<GatewayEv
     }
 
     const pendingEvents: GatewayEvent[] = [];
-    const parsed = await consumeOpenAiSse(response.body, {
-      onThink: (text) => pendingEvents.push({ type: 'think', text }),
-      // 仅当无回想工具时实时透出 delta，防止工具轮顺口说的话污染正文
-      onDelta: !opts.tools || opts.tools.length === 0 ? (text) => pendingEvents.push({ type: 'delta', text }) : undefined,
-    });
+    const parsed = target.isAnthropic
+      ? await consumeAnthropicSse(response.body, {
+          onThink: (text) => pendingEvents.push({ type: 'think', text }),
+          onDelta: !opts.tools || opts.tools.length === 0 ? (text) => pendingEvents.push({ type: 'delta', text }) : undefined,
+        })
+      : await consumeOpenAiSse(response.body, {
+          onThink: (text) => pendingEvents.push({ type: 'think', text }),
+          // 仅当无回想工具时实时透出 delta，防止工具轮顺口说的话污染正文
+          onDelta: !opts.tools || opts.tools.length === 0 ? (text) => pendingEvents.push({ type: 'delta', text }) : undefined,
+        });
 
     for (const ev of pendingEvents) yield ev;
 

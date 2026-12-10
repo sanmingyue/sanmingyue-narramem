@@ -3,12 +3,15 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { resetCapabilityCaches, runAgent } from './run-agent.js';
+import { mapWithConcurrency } from '@narramem/shared';
+import { buildAnthropicPayload, resetCapabilityCaches, runAgent } from './run-agent.js';
 import { mergeToolCallDelta } from './sse-parser.js';
 import {
   countTextTokens,
   listStConnectionProfiles,
+  resetEndpointKeyCursors,
   resolveAgentTarget,
+  resolveAllSlotSummaries,
   writeStSecretValue,
 } from './st-bridge.js';
 import type { GatewayEvent } from './types.js';
@@ -26,6 +29,17 @@ beforeAll(async () => {
       requestCount++;
       const body = raw ? JSON.parse(raw) : {};
       lastPayloads.push(body);
+
+      // 场景 0：原生 Anthropic /v1/messages SSE 流式返回
+      if (req.url && req.url.endsWith('/messages')) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+        res.write('event: message_start\ndata: ' + JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 33 } } }) + '\n\n');
+        res.write('event: content_block_delta\ndata: ' + JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: '原生思考' } }) + '\n\n');
+        res.write('event: content_block_delta\ndata: ' + JSON.stringify({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: '月色落进庭院。' } }) + '\n\n');
+        res.write('event: message_delta\ndata: ' + JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 9 } }) + '\n\n');
+        res.end();
+        return;
+      }
 
       // 场景 1：模拟不支持 reasoning_effort 的端点首轮返回 400
       if (body.model === 'no-effort-model' && body.reasoning_effort) {
@@ -282,5 +296,139 @@ describe('M02 Native Channel Gateway & Tokenizer Bridge', () => {
     expect(acc.map((x) => x.function.name)).toEqual(['read_guide', 'read_guide', 'create_card']);
     expect(acc.map((x) => x.id)).toEqual(['call_a', 'call_b', 'call_c']);
     expect(acc[0].extra_content?.google?.thought_signature).toBe('sig_abc_123');
+  });
+
+  it('routes writer / state / illus independently, rotates multiple keys per endpoint, and enforces concurrency limit', async () => {
+    resetEndpointKeyCursors();
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'narramem-multi-ep-'));
+    try {
+      const saved = await writeStSecretValue({ root: tmpDir }, 'custom', 'st-premium-key-9999', 'Premium', tmpDir);
+      await fs.writeFile(
+        path.join(tmpDir, 'settings.json'),
+        JSON.stringify({
+          oai_settings: { chat_completion_source: 'custom', custom_url: 'http://127.0.0.1:9001/v1', custom_model: 'default-m' },
+          extension_settings: {
+            connectionManager: {
+              profiles: [
+                {
+                  id: 'prof-opus',
+                  name: '正文高配',
+                  mode: 'cc',
+                  api: 'custom',
+                  model: 'claude-opus-4-6',
+                  'api-url': 'http://127.0.0.1:9002/v1',
+                  'secret-id': saved.id,
+                },
+              ],
+            },
+          },
+        }),
+      );
+
+      const narramemRoot = path.join(tmpDir, 'narramem');
+      await fs.mkdir(narramemRoot, { recursive: true });
+      await fs.writeFile(
+        path.join(narramemRoot, 'engines.json'),
+        JSON.stringify({
+          endpoints: [
+            {
+              name: '后台便宜站',
+              baseUrl: 'http://127.0.0.1:9003/v1',
+              apiKey: 'bg-key-A',
+              apiKeys: ['bg-key-A', 'bg-key-B', 'bg-key-C'],
+              defaultModel: 'deepseek-chat',
+            },
+            {
+              name: '画图导演站',
+              baseUrl: 'http://127.0.0.1:9004/v1',
+              apiKey: 'illus-key-1',
+              defaultModel: 'gemini-2.5-flash',
+            },
+          ],
+          slots: {
+            writer: { mode: 'st-profile', profileId: 'prof-opus' },
+            state: { mode: 'custom-endpoint', endpointName: '后台便宜站', model: 'deepseek-chat' },
+            illus: { mode: 'custom-endpoint', endpointName: '画图导演站', model: 'gemini-2.5-flash' },
+          },
+          concurrency: { scribe: 2 },
+        }),
+      );
+
+      // 1. 正文走 ST Profile、叙忆走后台便宜站、插画导演走画图导演站、设计师未单配自动跟随叙忆
+      const wTarget = await resolveAgentTarget('writer', { root: tmpDir }, narramemRoot, tmpDir);
+      const s1 = await resolveAgentTarget('state', { root: tmpDir }, narramemRoot, tmpDir);
+      const s2 = await resolveAgentTarget('state', { root: tmpDir }, narramemRoot, tmpDir);
+      const s3 = await resolveAgentTarget('design', { root: tmpDir }, narramemRoot, tmpDir);
+      const iTarget = await resolveAgentTarget('illus', { root: tmpDir }, narramemRoot, tmpDir);
+
+      expect(wTarget.model).toBe('claude-opus-4-6');
+      expect(wTarget.apiKey).toBe('st-premium-key-9999');
+      expect(iTarget.model).toBe('gemini-2.5-flash');
+      expect(iTarget.apiKey).toBe('illus-key-1');
+      // 3 次并发调用「后台便宜站」应严格轮询使用 3 把不同 Key
+      expect([s1.apiKey, s2.apiKey, s3.apiKey]).toEqual(['bg-key-A', 'bg-key-B', 'bg-key-C']);
+
+      const summaries = await resolveAllSlotSummaries({ root: tmpDir }, narramemRoot, tmpDir);
+      expect(summaries.writer.sourceLabel).toBe('酒馆配置：正文高配');
+      expect(summaries.state.sourceLabel).toBe('自定义：后台便宜站');
+      expect(summaries.design.inheritedFrom).toBe('state');
+      expect(summaries.illus.isExplicit).toBe(true);
+
+      // 2. mapWithConcurrency 严格限制最大并发数且保持顺序
+      let running = 0;
+      let peak = 0;
+      const out = await mapWithConcurrency([1, 2, 3, 4, 5], 2, async (n) => {
+        running++;
+        peak = Math.max(peak, running);
+        await new Promise((r) => setTimeout(r, 15));
+        running--;
+        return n * 10;
+      });
+      expect(peak).toBeLessThanOrEqual(2);
+      expect(out).toEqual([10, 20, 30, 40, 50]);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports native Anthropic /v1/messages payload conversion and streaming SSE', async () => {
+    const payload = buildAnthropicPayload(
+      {
+        agentId: 'writer',
+        source: 'claude',
+        baseUrl,
+        apiKey: 'demo-ant-key',
+        model: 'claude-sonnet-4-6',
+        isAnthropic: true,
+        isLocal: true,
+      },
+      [
+        { role: 'system', content: '系统规则' },
+        { role: 'user', content: '第一句' },
+        { role: 'user', content: '第二句' },
+      ],
+      { agentId: 'writer', messages: [] },
+    );
+    expect(Array.isArray(payload.system)).toBe(true);
+    expect((payload.messages as any[])).toHaveLength(1); // 相邻 user 自动合并
+
+    const events: GatewayEvent[] = [];
+    for await (const ev of runAgent({
+      agentId: 'writer',
+      targetOverride: {
+        source: 'claude',
+        baseUrl,
+        apiKey: 'demo-ant-key',
+        model: 'claude-sonnet-4-6',
+        isAnthropic: true,
+        isLocal: true,
+      },
+      messages: [{ role: 'user', content: '测试原生 Claude' }],
+    })) {
+      events.push(ev);
+    }
+    expect(events.some((e) => e.type === 'think' && e.text === '原生思考')).toBe(true);
+    const result = events.find((e) => e.type === 'result');
+    expect(result && result.type === 'result' ? result.body : '').toBe('月色落进庭院。');
   });
 });

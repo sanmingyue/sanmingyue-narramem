@@ -80,6 +80,7 @@ export async function init(router: Router): Promise<void> {
       saveDir: ev.saveDir,
       turn: ev.turn,
       userRole: ev.userRole,
+      userDirs: ev.userDirs as any,
       userNarramemRoot: ev.userNarramemRoot,
     });
     void logistics.enqueue(
@@ -89,6 +90,7 @@ export async function init(router: Router): Promise<void> {
         worldDir: ev.worldDir,
         turn: ev.turn,
         userRole: ev.userRole,
+        userDirs: ev.userDirs as any,
         userNarramemRoot: ev.userNarramemRoot,
       },
       ['dream', 'compact', 'persona', 'tidy', 'advance', 'offwriter'],

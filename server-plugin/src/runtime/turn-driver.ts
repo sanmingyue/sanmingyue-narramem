@@ -4,7 +4,7 @@
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { KeyedMutex, TypedEventBus } from '@narramem/shared';
+import { KeyedMutex, mapWithConcurrency, TypedEventBus } from '@narramem/shared';
 import {
   buildWriterReminders,
   normalizeVars,
@@ -52,6 +52,7 @@ import {
 import type { StUserDirectories } from '../kernel/paths.js';
 import { exists, readJsonSafe, readTextSafe, writeAtomic, writeJsonAtomic } from '../kernel/storage-adapter.js';
 import { runAgent } from '../gateway/run-agent.js';
+import { readEngineConfig } from '../gateway/st-bridge.js';
 import type { AgentTarget, ChatMessage, SamplingParams, ToolDef } from '../gateway/types.js';
 import { renderDreamForWriter } from '../lifecycle/dream.js';
 import { readCardMeta, readSaveConfig, scanWorldCardFiles } from '../world/world-service.js';
@@ -456,46 +457,51 @@ export class TurnOrchestrator {
       varTail = renderVarsForScribe(schema, normalizeVars(schema, curRaw, sceneMeta), present);
     }
 
-    // 并发执行所有叙忆分片
-    const results = await Promise.all(
-      slices.map(async (slice) => {
-        const feedParts = [
-          `本轮编号：${padTurn(opts.turn)}｜玩家角色：${opts.userRole}`,
-          `<本轮输入>\n${inputText}\n</本轮输入>`,
-          `<本轮正文>\n${bodyText}\n</本轮正文>`,
-          prevBodyText ? `<上轮正文>\n${prevBodyText.slice(-1200)}\n</上轮正文>` : '',
-          sceneNow ? `<当前场景>\n${sceneNow}\n</当前场景>` : '',
-          slice.name === '记数' && varTail ? `<变量规矩与当前值>\n${varTail}\n</变量规矩与当前值>` : '',
-          `\n【本份职责】\n${slice.instruction}\n其余的块一个字都不写。`,
-        ].filter(Boolean);
+    // 按用户配置的后台并发上限执行所有叙忆分片（默认 4，可在设置 1~8 自由调整，配合多 Key 轮询防 429）
+    const engCfg = await readEngineConfig(opts.userNarramemRoot).catch(() => ({
+      slots: {},
+      endpoints: [],
+      concurrency: { scribe: 4 },
+    }));
+    const scribeConcurrency = Math.max(1, Math.min(8, Number(engCfg.concurrency?.scribe || 4)));
 
-        const msgs: ChatMessage[] = [
-          { role: 'system', content: DEFAULT_SCRIBE_SYSTEM },
-          { role: 'user', content: feedParts.join('\n\n') },
-        ];
+    const results = await mapWithConcurrency(slices, scribeConcurrency, async (slice) => {
+      const feedParts = [
+        `本轮编号：${padTurn(opts.turn)}｜玩家角色：${opts.userRole}`,
+        `<本轮输入>\n${inputText}\n</本轮输入>`,
+        `<本轮正文>\n${bodyText}\n</本轮正文>`,
+        prevBodyText ? `<上轮正文>\n${prevBodyText.slice(-1200)}\n</上轮正文>` : '',
+        sceneNow ? `<当前场景>\n${sceneNow}\n</当前场景>` : '',
+        slice.name === '记数' && varTail ? `<变量规矩与当前值>\n${varTail}\n</变量规矩与当前值>` : '',
+        `\n【本份职责】\n${slice.instruction}\n其余的块一个字都不写。`,
+      ].filter(Boolean);
 
-        let outText = '';
-        let errMsg = '';
-        for await (const ev of runAgent({
-          agentId: 'state',
-          userDirs: opts.userDirs,
-          userDataRoot: opts.userNarramemRoot,
-          targetOverride: opts.scribeTargetOverride,
-          messages: msgs,
-          toolRounds: 0,
-          signal: opts.signal,
-        })) {
-          if (ev.type === 'error') errMsg = ev.text;
-          if (ev.type === 'result') outText = ev.body;
-        }
+      const msgs: ChatMessage[] = [
+        { role: 'system', content: DEFAULT_SCRIBE_SYSTEM },
+        { role: 'user', content: feedParts.join('\n\n') },
+      ];
 
-        if (errMsg || !outText.trim()) {
-          return { slice, text: '', error: errMsg || '叙忆分片返回空内容' };
-        }
-        const filtered = keepOnlyBlocks(outText, slice.allow, slice.deny);
-        return { slice, text: filtered, error: '' };
-      }),
-    );
+      let outText = '';
+      let errMsg = '';
+      for await (const ev of runAgent({
+        agentId: 'state',
+        userDirs: opts.userDirs,
+        userDataRoot: opts.userNarramemRoot,
+        targetOverride: opts.scribeTargetOverride,
+        messages: msgs,
+        toolRounds: 0,
+        signal: opts.signal,
+      })) {
+        if (ev.type === 'error') errMsg = ev.text;
+        if (ev.type === 'result') outText = ev.body;
+      }
+
+      if (errMsg || !outText.trim()) {
+        return { slice, text: '', error: errMsg || '叙忆分片返回空内容' };
+      }
+      const filtered = keepOnlyBlocks(outText, slice.allow, slice.deny);
+      return { slice, text: filtered, error: '' };
+    });
 
     const failedSlices = results.filter((r) => Boolean(r.error)).map((r) => r.slice.name);
     const mergedBlocksText = results.map((r) => r.text).filter(Boolean).join('\n\n');
@@ -538,6 +544,7 @@ export class TurnOrchestrator {
         worldDir: opts.worldDir,
         userRole: opts.userRole,
         userNarramemRoot: opts.userNarramemRoot,
+        userDirs: opts.userDirs,
       });
     }
 

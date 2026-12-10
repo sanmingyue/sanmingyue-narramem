@@ -12,7 +12,7 @@ A reversible dual-core plugin for SillyTavern (v1.18+ / v1.19+) combining a dedi
 
 Narramem brings a standalone narrative-and-memory engine into SillyTavern as a self-contained Server Plugin + thin launcher extension + Vue 3 interface:
 
-- **Reuse Your SillyTavern Setup**: Works alongside your existing SillyTavern API profiles, tokenizers, character PNG library, and `OpenAI Settings` presets.
+- **Multi-Channel API Routing, 14 Independent Slots & Multi-Key Concurrency**: Reuse SillyTavern's active connection and all Connection Profiles (including native Anthropic Messages API and OpenAI-compatible endpoints), add unlimited custom endpoints with automatic multi-key round-robin rotation, assign different APIs/models independently to `writer`, `state` (background memory), `illus` (illustration director), `design`, `tidy`/`compact`/`dream`, and `write_card`, and tune background scribe concurrency (1–8).
 - **Reversible Toggle**: Optionally takes over `/` as the default UI while keeping `/classic` and `/?native=1` always accessible. Uninstalling restores `src/server-main.js` byte-for-byte (verified by SHA-256) and preserves all user saves and cards.
 - **Presets vs. Memory Layer Boundary**:
   - **Main chat presets** are completely up to you—use any of your own SillyTavern presets and toggle individual entries non-destructively (saved separately in `preset-overrides.json`).

@@ -11,6 +11,7 @@ import CardsLibraryView, {
   type StLibraryCardItem,
   type WorldSummaryItem,
 } from './components/CardsLibraryView.vue';
+import ChannelManager from './components/ChannelManager.vue';
 import GenericStatusBar, { type GenericVarSchema } from './components/GenericStatusBar.vue';
 import LifecycleDrawer from './components/LifecycleDrawer.vue';
 import NmIcon from './components/NmIcon.vue';
@@ -180,12 +181,6 @@ const drawingTurn = ref<number | null>(null);
 const newWorld = ref('');
 const newRole = ref('沈渡');
 const newOpening = ref('');
-
-// API 连接表单
-const epName = ref('default-oai');
-const epUrl = ref('');
-const epKey = ref('');
-const epModel = ref('');
 
 // NovelAI 生图设置
 const naiConfig = ref<any>({
@@ -878,35 +873,6 @@ async function doRewind(toTurn: number) {
   });
   await openSave(currentSaveId.value);
   showToast(`已退回至${formatTurnLabel(toTurn)}`, 'success');
-}
-
-async function saveCustomEndpoint() {
-  if (!epUrl.value.trim() || !epModel.value.trim()) {
-    errorBanner.value = '请填写接口地址（Base URL）和模型名称';
-    return;
-  }
-  await apiRequest('/gateway/engines', {
-    method: 'POST',
-    body: {
-      endpoints: [
-        {
-          name: epName.value.trim() || 'default-oai',
-          baseUrl: epUrl.value.trim(),
-          apiKey: epKey.value.trim(),
-          defaultModel: epModel.value.trim(),
-        },
-      ],
-      slots: {
-        writer: { mode: 'custom-endpoint', endpointName: epName.value.trim() || 'default-oai', model: epModel.value.trim() },
-        state: { mode: 'custom-endpoint', endpointName: epName.value.trim() || 'default-oai', model: epModel.value.trim() },
-        lens: { mode: 'custom-endpoint', endpointName: epName.value.trim() || 'default-oai', model: epModel.value.trim() },
-        write_card: { mode: 'custom-endpoint', endpointName: epName.value.trim() || 'default-oai', model: epModel.value.trim() },
-      },
-    },
-  });
-  epKey.value = '';
-  showToast('API 连接配置已保存', 'success');
-  await refreshAll(false);
 }
 
 async function saveNaiSettings() {
@@ -2151,7 +2117,7 @@ onBeforeUnmount(() => {
 
       <!-- ==================== 视图 4：设置 ==================== -->
       <main v-else class="flex-1 overflow-y-auto p-4 sm:p-7 pb-24 lg:pb-10 nm-safe-top nm-reading-stage">
-        <div class="max-w-3xl mx-auto space-y-5">
+        <div class="max-w-4xl mx-auto space-y-5">
           <!-- 0. 版本与在线更新 -->
           <section data-testid="settings-updater" class="nm-surface border rounded-2xl p-5 space-y-3 text-xs">
             <div class="flex flex-wrap items-center justify-between gap-2">
@@ -2267,21 +2233,11 @@ onBeforeUnmount(() => {
             </div>
           </section>
 
-          <!-- 2. API 连接 -->
-          <section class="nm-surface border rounded-2xl p-5 space-y-3">
-            <h2 class="text-sm font-bold" style="color: var(--fg-strong)">API 连接</h2>
-            <p class="text-xs" style="color: var(--fg-muted)">
-              自动继承你在原版 SillyTavern 中已配好的全部连接配置（已识别 {{ engineInfo?.stProfiles?.length || 0 }} 个配置），也可在此直接添加自定义 OpenAI 兼容接口：
-            </p>
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
-              <input v-model="epUrl" placeholder="接口地址（如 https://.../v1）" class="nm-soft border rounded-lg px-3 py-2" />
-              <input v-model="epModel" placeholder="模型名称" class="nm-soft border rounded-lg px-3 py-2" />
-              <input v-model="epKey" type="password" placeholder="API 密钥（仅保存在本地后端，留空保持不变）" class="nm-soft border rounded-lg px-3 py-2" />
-              <button class="rounded-lg px-3 py-2 font-semibold cursor-pointer" style="background: var(--accent); color: var(--accent-ink)" @click="saveCustomEndpoint">
-                保存连接配置
-              </button>
-            </div>
-          </section>
+          <!-- 2. 多渠道 API、分槽位策略与后台并发 -->
+          <ChannelManager
+            @updated="engineInfo = $event"
+            @toast="({ text, tone }) => showToast(text, tone || 'info')"
+          />
 
           <!-- 3. 插画生成（NovelAI） -->
           <section class="nm-surface border rounded-2xl p-5 space-y-3">

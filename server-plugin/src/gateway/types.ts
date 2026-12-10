@@ -70,12 +70,49 @@ export interface CustomEndpointConfig {
   name: string;
   baseUrl: string;
   apiKey: string;
+  /** 可选多把密钥（并发请求自动轮询分流，防单 Key 触发 429）；留空时退回 apiKey */
+  apiKeys?: string[];
   defaultModel?: string;
+}
+
+export interface ConcurrencyConfig {
+  /** 后台叙忆分片最大并发数（1 ~ 8，默认 4） */
+  scribe?: number;
 }
 
 export interface EngineConfigFile {
   slots: Partial<Record<AgentId, AgentSlotBinding>>;
   endpoints: CustomEndpointConfig[];
+  concurrency?: ConcurrencyConfig;
+}
+
+export interface StCurrentSummary {
+  source: string;
+  baseUrl: string;
+  model: string;
+  hasKey: boolean;
+  isLocal: boolean;
+}
+
+export interface StReverseProxySummary {
+  name: string;
+  url: string;
+}
+
+export interface ResolvedSlotSummary {
+  agentId: AgentId;
+  isExplicit: boolean;
+  inheritedFrom: 'state' | 'writer' | null;
+  mode: 'st-current' | 'st-profile' | 'custom-endpoint';
+  sourceLabel: string;
+  endpointName?: string;
+  profileId?: string;
+  profileName?: string;
+  model: string;
+  baseUrl: string;
+  reasoningEffort: string;
+  hasKey: boolean;
+  isLocal: boolean;
 }
 
 export type GatewayEvent =

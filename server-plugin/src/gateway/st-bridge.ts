@@ -1,13 +1,18 @@
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { FOLLOW_STATE_AGENTS, type AgentId } from '@narramem/shared';
+import { AGENT_IDS, FOLLOW_STATE_AGENTS, type AgentId } from '@narramem/shared';
 import type { StUserDirectories } from '../kernel/paths.js';
 import { readJsonSafe, writeJsonAtomic } from '../kernel/storage-adapter.js';
 import type {
+  AgentSlotBinding,
   AgentTarget,
   CacheBudgetReport,
   ChatMessage,
+  CustomEndpointConfig,
   EngineConfigFile,
+  ResolvedSlotSummary,
+  StCurrentSummary,
+  StReverseProxySummary,
   TokenCountResult,
 } from './types.js';
 
@@ -106,6 +111,86 @@ export function maskSecret(key: string): string {
   return `${s.slice(0, 4)}***${s.slice(-4)}`;
 }
 
+export function maskSecretTail(key: string): string {
+  const s = String(key || '').trim();
+  if (!s) return '';
+  return s.length <= 4 ? '****' : s.slice(-4);
+}
+
+/** 归一化单个自定义出处的全部有效密钥列表（兼容旧单 key 字段 apiKey 与新多 key 字段 apiKeys） */
+export function getEndpointKeys(ep: Pick<CustomEndpointConfig, 'apiKey' | 'apiKeys'>): string[] {
+  const list: string[] = [];
+  if (Array.isArray(ep.apiKeys)) {
+    for (const k of ep.apiKeys) {
+      const clean = String(k || '').trim();
+      if (clean && !list.includes(clean)) list.push(clean);
+    }
+  }
+  const single = String(ep.apiKey || '').trim();
+  if (single && !list.includes(single)) list.unshift(single);
+  return list;
+}
+
+/** 每个自定义出处的进程内轮询指针，让并发分片自动错开使用不同密钥，防单 Key 429 */
+const endpointKeyCursor = new Map<string, number>();
+
+export function pickEndpointKey(ep: CustomEndpointConfig): string {
+  const keys = getEndpointKeys(ep);
+  if (keys.length === 0) return '';
+  if (keys.length === 1) return keys[0]!;
+  const cur = endpointKeyCursor.get(ep.name) || 0;
+  endpointKeyCursor.set(ep.name, (cur + 1) % keys.length);
+  return keys[cur % keys.length]!;
+}
+
+export function resetEndpointKeyCursors(): void {
+  endpointKeyCursor.clear();
+}
+
+export async function listStReverseProxies(userDirs?: StUserDirectories): Promise<StReverseProxySummary[]> {
+  const settings = await readStSettings(userDirs);
+  const raw = settings?.oai_settings?.proxies;
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((p): p is Record<string, any> => Boolean(p && typeof p === 'object' && p.name && p.url))
+    .map((p) => ({
+      name: String(p.name).trim(),
+      url: String(p.url).trim(),
+    }));
+}
+
+export async function readStCurrentSummary(
+  userDirs?: StUserDirectories,
+  stRoot = process.cwd(),
+): Promise<StCurrentSummary> {
+  const settings = await readStSettings(userDirs);
+  const oai = settings?.oai_settings || {};
+  const source = String(oai.chat_completion_source || 'custom');
+  const rawUrl =
+    source === 'custom'
+      ? String(oai.custom_url || oai.reverse_proxy || '')
+      : String(oai.reverse_proxy || SOURCE_TO_BASE_URL[source] || '');
+  const baseUrl = rawUrl.replace(/\/+$/, '');
+  const modelKeyMap: Record<string, string> = {
+    openai: 'openai_model',
+    claude: 'claude_model',
+    openrouter: 'openrouter_model',
+    deepseek: 'deepseek_model',
+    makersuite: 'google_model',
+    custom: 'custom_model',
+  };
+  const modelField = modelKeyMap[source] || `${source}_model`;
+  const model = String(oai[modelField] || oai.custom_model || oai.openai_model || '');
+  const apiKey = await readStSecretValue(userDirs, source, undefined, stRoot);
+  return {
+    source,
+    baseUrl,
+    model,
+    hasKey: Boolean(apiKey),
+    isLocal: isLocalBaseUrl(baseUrl),
+  };
+}
+
 /**
  * 读取 ST 用户 settings.json（只读安全解析）。
  */
@@ -199,10 +284,18 @@ export async function writeStSecretValue(
 }
 
 export async function readEngineConfig(userNarramemRoot: string): Promise<EngineConfigFile> {
-  return readJsonSafe<EngineConfigFile>(path.join(userNarramemRoot, 'engines.json'), {
+  const raw = await readJsonSafe<EngineConfigFile>(path.join(userNarramemRoot, 'engines.json'), {
     slots: {},
     endpoints: [],
   });
+  const scribeLimit = Number(raw?.concurrency?.scribe);
+  return {
+    slots: raw?.slots && typeof raw.slots === 'object' ? raw.slots : {},
+    endpoints: Array.isArray(raw?.endpoints) ? raw.endpoints : [],
+    concurrency: {
+      scribe: Number.isFinite(scribeLimit) ? Math.max(1, Math.min(8, Math.floor(scribeLimit))) : 4,
+    },
+  };
 }
 
 export async function writeEngineConfig(userNarramemRoot: string, cfg: EngineConfigFile): Promise<void> {
@@ -210,29 +303,44 @@ export async function writeEngineConfig(userNarramemRoot: string, cfg: EngineCon
 }
 
 /**
- * 解析指定 Agent 槽位的真实执行目标（支持 13+1 槽位、`FOLLOW_STATE_AGENTS` 继承与 ST 原生渠道回退）。
+ * 解析显式目标（用于「测试连通」或选模前「拉取模型列表」，无需先落盘保存槽位）。
  */
-export async function resolveAgentTarget(
-  agentId: AgentId,
+export async function resolveExplicitTarget(
+  spec: {
+    mode: 'st-current' | 'st-profile' | 'custom-endpoint' | 'raw';
+    profileId?: string;
+    endpointName?: string;
+    model?: string;
+    reasoningEffort?: string;
+    baseUrl?: string;
+    apiKey?: string;
+  },
   userDirs?: StUserDirectories,
   userNarramemRoot?: string,
   stRoot = process.cwd(),
+  agentId: AgentId = 'writer',
 ): Promise<AgentTarget> {
+  if (spec.mode === 'raw') {
+    const baseUrl = String(spec.baseUrl || '').trim().replace(/\/+$/, '');
+    const source = isAnthropicEndpoint('custom', baseUrl) ? 'claude' : 'custom';
+    return {
+      agentId,
+      source,
+      baseUrl,
+      apiKey: String(spec.apiKey || '').trim(),
+      model: String(spec.model || '').trim(),
+      reasoningEffort: spec.reasoningEffort,
+      isAnthropic: isAnthropicEndpoint(source, baseUrl),
+      isLocal: isLocalBaseUrl(baseUrl),
+    };
+  }
+
   const cfg = userNarramemRoot
     ? await readEngineConfig(userNarramemRoot)
     : ({ slots: {}, endpoints: [] } satisfies EngineConfigFile);
 
-  let binding = cfg.slots[agentId];
-  if (!binding && FOLLOW_STATE_AGENTS.has(agentId)) {
-    binding = cfg.slots.state;
-  }
-  if (!binding && agentId !== 'writer') {
-    binding = cfg.slots.writer;
-  }
-
-  // 模式 1：叙忆自定义独立出处
-  if (binding?.mode === 'custom-endpoint' && binding.endpointName) {
-    const ep = cfg.endpoints.find((e) => e.name === binding!.endpointName);
+  if (spec.mode === 'custom-endpoint' && spec.endpointName) {
+    const ep = cfg.endpoints.find((e) => e.name === spec.endpointName);
     if (ep) {
       const baseUrl = ep.baseUrl.replace(/\/+$/, '');
       const source = isAnthropicEndpoint('custom', baseUrl) ? 'claude' : 'custom';
@@ -240,40 +348,41 @@ export async function resolveAgentTarget(
         agentId,
         source,
         baseUrl,
-        apiKey: ep.apiKey,
-        model: binding.model || ep.defaultModel || '',
-        reasoningEffort: binding.reasoningEffort,
+        apiKey: pickEndpointKey(ep),
+        model: spec.model || ep.defaultModel || '',
+        reasoningEffort: spec.reasoningEffort,
         isAnthropic: isAnthropicEndpoint(source, baseUrl),
         isLocal: isLocalBaseUrl(baseUrl),
       };
     }
   }
 
-  // 模式 2：绑定 ST Connection Profile
   const settings = await readStSettings(userDirs);
   const profiles = await listStConnectionProfiles(userDirs);
-  if (binding?.mode === 'st-profile' && binding.profileId) {
-    const prof = profiles.find((p) => p.id === binding!.profileId);
+  const proxies = await listStReverseProxies(userDirs);
+  if (spec.mode === 'st-profile' && spec.profileId) {
+    const prof = profiles.find((p) => p.id === spec.profileId);
     if (prof) {
       const source = prof.api || 'custom';
-      const baseUrl = (prof.apiUrl || SOURCE_TO_BASE_URL[source] || '').replace(/\/+$/, '');
+      const proxyHit = prof.proxy && prof.proxy !== 'None' ? proxies.find((x) => x.name === prof.proxy) : undefined;
+      const baseUrl = (prof.apiUrl || proxyHit?.url || SOURCE_TO_BASE_URL[source] || '').replace(/\/+$/, '');
       const apiKey = await readStSecretValue(userDirs, source, prof.secretId, stRoot);
       return {
         agentId,
         source,
         baseUrl,
         apiKey,
-        model: binding.model || prof.model,
+        model: spec.model || prof.model,
         profileId: prof.id,
         profileName: prof.name,
-        reasoningEffort: binding.reasoningEffort,
+        reasoningEffort: spec.reasoningEffort,
         isAnthropic: isAnthropicEndpoint(source, baseUrl),
         isLocal: isLocalBaseUrl(baseUrl),
       };
     }
   }
 
-  // 模式 3（默认兜底）：直接复用 ST 当前活跃 OAI 渠道配置
+  // 默认回退：ST 当前活跃 OAI 渠道
   const oai = settings?.oai_settings || {};
   const source = String(oai.chat_completion_source || 'custom');
   const rawUrl =
@@ -290,7 +399,7 @@ export async function resolveAgentTarget(
     custom: 'custom_model',
   };
   const modelField = modelKeyMap[source] || `${source}_model`;
-  const model = binding?.model || String(oai[modelField] || oai.custom_model || oai.openai_model || '');
+  const model = spec.model || String(oai[modelField] || oai.custom_model || oai.openai_model || '');
   const apiKey = await readStSecretValue(userDirs, source, undefined, stRoot);
 
   return {
@@ -299,10 +408,130 @@ export async function resolveAgentTarget(
     baseUrl,
     apiKey,
     model,
-    reasoningEffort: binding?.reasoningEffort || (oai.reasoning_effort ? String(oai.reasoning_effort) : undefined),
+    reasoningEffort: spec.reasoningEffort || (oai.reasoning_effort ? String(oai.reasoning_effort) : undefined),
     isAnthropic: isAnthropicEndpoint(source, baseUrl),
     isLocal: isLocalBaseUrl(baseUrl),
   };
+}
+
+/**
+ * 解析指定 Agent 槽位的真实执行目标（支持 14 槽位、`FOLLOW_STATE_AGENTS` 继承、多 Key 轮询与 ST 原生渠道回退）。
+ */
+export async function resolveAgentTarget(
+  agentId: AgentId,
+  userDirs?: StUserDirectories,
+  userNarramemRoot?: string,
+  stRoot = process.cwd(),
+): Promise<AgentTarget> {
+  const cfg = userNarramemRoot
+    ? await readEngineConfig(userNarramemRoot)
+    : ({ slots: {}, endpoints: [] } satisfies EngineConfigFile);
+
+  let binding: AgentSlotBinding | undefined = cfg.slots[agentId];
+  if (!binding && FOLLOW_STATE_AGENTS.has(agentId)) {
+    binding = cfg.slots.state;
+  }
+  if (!binding && agentId !== 'writer') {
+    binding = cfg.slots.writer;
+  }
+
+  return resolveExplicitTarget(
+    {
+      mode: binding?.mode || 'st-current',
+      profileId: binding?.profileId,
+      endpointName: binding?.endpointName,
+      model: binding?.model,
+      reasoningEffort: binding?.reasoningEffort,
+    },
+    userDirs,
+    userNarramemRoot,
+    stRoot,
+    agentId,
+  );
+}
+
+/**
+ * 一次性计算全部 14 槽位的脱敏生效摘要（供前端设置页直观展示每格走哪个出处、是否继承自叙忆/正文）。
+ */
+export async function resolveAllSlotSummaries(
+  userDirs?: StUserDirectories,
+  userNarramemRoot?: string,
+  stRoot = process.cwd(),
+): Promise<Record<AgentId, ResolvedSlotSummary>> {
+  const cfg = userNarramemRoot
+    ? await readEngineConfig(userNarramemRoot)
+    : ({ slots: {}, endpoints: [] } satisfies EngineConfigFile);
+  const profiles = await listStConnectionProfiles(userDirs);
+  const stCurrent = await readStCurrentSummary(userDirs, stRoot);
+  const out = {} as Record<AgentId, ResolvedSlotSummary>;
+
+  for (const agentId of AGENT_IDS) {
+    const explicit = cfg.slots[agentId];
+    let effective = explicit;
+    let inheritedFrom: 'state' | 'writer' | null = null;
+    if (!effective && FOLLOW_STATE_AGENTS.has(agentId) && cfg.slots.state) {
+      effective = cfg.slots.state;
+      inheritedFrom = 'state';
+    }
+    if (!effective && agentId !== 'writer' && cfg.slots.writer) {
+      effective = cfg.slots.writer;
+      inheritedFrom = 'writer';
+    }
+
+    const mode = effective?.mode || 'st-current';
+    let sourceLabel = '酒馆当前连接';
+    let baseUrl = stCurrent.baseUrl;
+    let model = effective?.model || stCurrent.model;
+    let hasKey = stCurrent.hasKey;
+    let isLocal = stCurrent.isLocal;
+    let profileName: string | undefined;
+
+    if (mode === 'custom-endpoint' && effective?.endpointName) {
+      const ep = cfg.endpoints.find((e) => e.name === effective!.endpointName);
+      if (ep) {
+        sourceLabel = `自定义：${ep.name}`;
+        baseUrl = ep.baseUrl.replace(/\/+$/, '');
+        model = effective.model || ep.defaultModel || '';
+        hasKey = getEndpointKeys(ep).length > 0;
+        isLocal = isLocalBaseUrl(baseUrl);
+      } else {
+        sourceLabel = `已删除出处（${effective.endpointName}）`;
+        baseUrl = '';
+        hasKey = false;
+      }
+    } else if (mode === 'st-profile' && effective?.profileId) {
+      const prof = profiles.find((p) => p.id === effective!.profileId);
+      if (prof) {
+        profileName = prof.name;
+        sourceLabel = `酒馆配置：${prof.name}`;
+        baseUrl = (prof.apiUrl || SOURCE_TO_BASE_URL[prof.api || 'custom'] || '').replace(/\/+$/, '');
+        model = effective.model || prof.model;
+        hasKey = Boolean(await readStSecretValue(userDirs, prof.api || 'custom', prof.secretId, stRoot));
+        isLocal = isLocalBaseUrl(baseUrl);
+      } else {
+        sourceLabel = '酒馆配置已移除（回退当前连接）';
+      }
+    } else {
+      sourceLabel = stCurrent.source ? `酒馆当前（${stCurrent.source}）` : '酒馆当前连接';
+    }
+
+    out[agentId] = {
+      agentId,
+      isExplicit: Boolean(explicit),
+      inheritedFrom,
+      mode,
+      sourceLabel,
+      endpointName: effective?.endpointName,
+      profileId: effective?.profileId,
+      profileName,
+      model,
+      baseUrl,
+      reasoningEffort: effective?.reasoningEffort || 'auto',
+      hasKey,
+      isLocal,
+    };
+  }
+  return out;
 }
 
 // ============================================================================

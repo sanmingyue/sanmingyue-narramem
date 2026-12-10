@@ -1,3 +1,25 @@
+export async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const cap = Math.max(1, Math.min(Math.floor(limit || 1), items.length));
+  const out = new Array<R>(items.length);
+  let cursor = 0;
+
+  async function worker(): Promise<void> {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) return;
+      out[idx] = await fn(items[idx]!, idx);
+    }
+  }
+
+  await Promise.all(Array.from({ length: cap }, () => worker()));
+  return out;
+}
+
 export class KeyedMutex {
   private readonly queues = new Map<string, Promise<void>>();
 
@@ -39,6 +61,7 @@ export type NarramemEventMap = {
     worldDir?: string;
     userRole?: string;
     userNarramemRoot?: string;
+    userDirs?: { root: string; [key: string]: string | undefined };
   };
   'archive:rewound': { userHandle: string; saveId: string; toTurn: number };
 };
