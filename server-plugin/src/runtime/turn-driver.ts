@@ -37,6 +37,7 @@ import {
   type StPresetJson,
 } from '@narramem/prompt-core';
 import {
+  annotateSceneDateTable,
   getSection,
   inputHasMeta,
   keepOnlyBlocks,
@@ -63,6 +64,7 @@ import {
   markStale,
   nextTurnNumber,
   padTurn,
+  readTurnTier,
   pickVersion,
   readStaleQueue,
   recoverInterruptedScribe,
@@ -207,7 +209,8 @@ async function buildDynamicWriterFeed(opts: {
   if (inputHasMeta(opts.inputText)) {
     addBlock('元指令', await readTextSafe(path.join(opts.saveDir, '元指令.md')));
   }
-  addBlock('场景', await readTextSafe(path.join(opts.saveDir, 'scene.md')));
+  const sceneFull = await readTextSafe(path.join(opts.saveDir, 'scene.md'));
+  addBlock('场景', annotateSceneDateTable(sceneFull, sceneMeta.date || ''));
   addBlock('旁白', opts.narr || (await readTextSafe(turnNarrPath(opts.saveDir, opts.turn))));
   addBlock('变量', varVisibleText);
   addBlock('暗账', varSecretText);
@@ -217,13 +220,17 @@ async function buildDynamicWriterFeed(opts: {
   addBlock('知情', filterKnowingForWriter(knowingRaw, presentNames, opts.inputText, 40));
   addBlock('待确认', await readTextSafe(path.join(opts.saveDir, 'pending.md')));
 
-  // 时间线（最近 15 轮 + 压缩区间）
+  // 时间线（保留全部压缩区间摘要 + 开场 T000 + 最近 15 轮单轮，避免区间摘要被字典序 slice 切丢）
   const tlDir = path.join(opts.saveDir, 'timeline');
   if (await exists(tlDir)) {
     const tlFiles = (await fs.readdir(tlDir)).filter((f) => f.endsWith('.md')).sort();
-    const recentTl = tlFiles.slice(-15);
+    const rangeFiles = tlFiles.filter((f) => !/^T\d+\.md$/i.test(f));
+    const singleFiles = tlFiles.filter((f) => /^T\d+\.md$/i.test(f));
+    const t0 = singleFiles.filter((f) => /^T0+\.md$/i.test(f));
+    const nonZeroSingles = singleFiles.filter((f) => !/^T0+\.md$/i.test(f)).slice(-15);
+    const orderedTl = [...t0, ...rangeFiles, ...nonZeroSingles];
     const tlChunks: string[] = [];
-    for (const f of recentTl) {
+    for (const f of orderedTl) {
       tlChunks.push(await readTextSafe(path.join(tlDir, f)));
     }
     addBlock('时间线', tlChunks.join('\n\n'));
@@ -549,6 +556,7 @@ export class TurnOrchestrator {
           await this.mutex.runExclusive(saveKey, () => restoreState(saveDir, first.turn));
         }
 
+        const originalTier = (await readTurnTier(saveDir, first.turn)) || (params.tier ?? 1);
         const fixed = await this.runScribeForTurn({
           saveKey,
           saveDir,
@@ -557,7 +565,7 @@ export class TurnOrchestrator {
           userNarramemRoot: params.userNarramemRoot,
           userDirs: params.userDirs,
           turn: first.turn,
-          tier: params.tier ?? 1,
+          tier: originalTier,
           userRole: cfg.userRole,
           seenWorldFiles: [],
           onlySliceNames: missingSlices.length > 0 ? missingSlices : undefined,

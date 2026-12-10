@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { TypedEventBus } from '@narramem/shared';
-import { applyCompactResult, listSingleTurnTimelines } from './compact.js';
+import { applyCompactResult, listSingleTurnTimelines, maybeRunCompact } from './compact.js';
+import { readTurnTier, saveVersion } from '../runtime/snapshot-manager.js';
 import { landDreamOutput, readDream, renderDreamForWriter } from './dream.js';
 import { LogisticsQueue } from './logistics-queue.js';
 import { filterOffscreenAdvanceOutput } from './offscreen.js';
@@ -127,6 +128,27 @@ describe('M07 Background Life-Cycle (Dream, Compact, Tidy, Offscreen, Queue Guar
     expect(remaining.map((x) => x.file)).toEqual(['T003.md']);
     const archived = await fs.readFile(path.join(saveDir, 'timeline', '原件', 'T001.md'), 'utf8');
     expect(archived).toContain('事件 1');
+  });
+
+  it('ignores archived range files when checking compact threshold and restores exact turn tier', async () => {
+    const saveDir = await makeTempSave();
+    // 历史已压缩区间本身超过 15000 字，热单轮却很短，不应触发反复每 6 轮重压
+    await fs.writeFile(path.join(saveDir, 'timeline', '0001-0040.md'), '压缩摘要'.repeat(5000), 'utf8');
+    for (let i = 41; i <= 57; i++) {
+      await fs.writeFile(path.join(saveDir, 'timeline', `T${String(i).padStart(3, '0')}.md`), `短事件 ${i}\n`, 'utf8');
+    }
+    const skipRes = await maybeRunCompact({ saveDir, force: false });
+    expect(skipRes.ran).toBe(false);
+    expect(skipRes.summary).toContain('未达压缩阈值');
+
+    await saveVersion(saveDir, 5, '第5轮正文', {
+      elapsedMs: 120,
+      model: 'mock',
+      tier: 3,
+      stopDiagnosis: '',
+    });
+    expect(await readTurnTier(saveDir, 5)).toBe(3);
+    expect(await readTurnTier(saveDir, 99)).toBe(0);
   });
 
   it('hard-blocks on-stage characters and player in offscreen advance output', () => {

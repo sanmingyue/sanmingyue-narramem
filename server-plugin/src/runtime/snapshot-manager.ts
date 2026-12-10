@@ -193,6 +193,16 @@ export async function listVersions(saveDir: string, turn: number): Promise<Versi
   return readJsonSafe<VersionMetaFile>(metaPath, { current: 0, list: [] });
 }
 
+/**
+ * 读取某一轮当前选中版本落盘时记录的真实档位（无记录时返回 0），用于补算历史轮次时还原原档位。
+ */
+export async function readTurnTier(saveDir: string, turn: number): Promise<number> {
+  const info = await listVersions(saveDir, turn);
+  const cur = info.current || 0;
+  const hit = (info.list || []).find((row) => row.n === cur);
+  return hit && hit.tier ? Number(hit.tier) : 0;
+}
+
 export async function pickVersion(saveDir: string, turn: number, nth: number): Promise<string> {
   const verDir = path.join(saveDir, '版本', padTurn(turn));
   const verFile = path.join(verDir, `${String(nth).padStart(2, '0')}.md`);

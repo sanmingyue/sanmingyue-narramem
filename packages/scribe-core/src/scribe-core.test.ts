@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  annotateSceneDateTable,
   calcDayNumber,
+  cleanDateTableRow,
   extractClock,
   inputHasMeta,
   keepOnlyBlocks,
@@ -85,5 +87,36 @@ describe('M06 @narramem/scribe-core (Fault-Tolerant Parser & Solo Slice Planner)
     expect(parseStaleSlices('叙忆·记数没跑成｜缺:记数')).toEqual(['记数']);
     expect(inputHasMeta('（帮我加快节奏）推门进去')).toBe(true);
     expect(inputHasMeta('推门进去')).toBe(false);
+  });
+
+  it('filters dirty date-table lines and annotates relative spans without mutating disk format', () => {
+    expect(cleanDateTableRow('沿用上一轮的日期表，新增以下几行：|')).toBeNull();
+    expect(cleanDateTableRow('| 事件 | 日期 | 第几天 |')).toBeNull();
+    expect(cleanDateTableRow('|---|---|---|')).toBeNull();
+    expect(cleanDateTableRow('初遇林晚 | 2026年4月1日')).toEqual({
+      event: '初遇林晚',
+      dateStr: '2026年4月1日',
+    });
+
+    const scene = [
+      '---',
+      'date: 2026-04-05',
+      '---',
+      '雨夜。',
+      '',
+      '## 日期表',
+      '',
+      '| 事件 | 日期 | 第几天 |',
+      '|---|---|---|',
+      '| 沿用上一轮的日期表，新增以下几行： |  |  |',
+      '| 初遇林晚 | 2026年4月1日 | 1 |',
+      '| 约定再会 | 2026年4月10日 | 10 |',
+      '| 今日比试 | 2026年4月5日 | 5 |',
+    ].join('\n');
+    const annotated = annotateSceneDateTable(scene, '2026-04-05');
+    expect(annotated).not.toContain('沿用上一轮');
+    expect(annotated).toContain('2026年4月1日（4天前）');
+    expect(annotated).toContain('2026年4月10日（还剩5天）');
+    expect(annotated).toContain('2026年4月5日（就是今天）');
   });
 });

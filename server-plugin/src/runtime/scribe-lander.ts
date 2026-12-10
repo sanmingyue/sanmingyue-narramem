@@ -14,6 +14,7 @@ import {
   BED_FIELDS,
   BED_SCENE_FIELDS,
   calcDayNumber,
+  cleanDateTableRow,
   extractClock,
   extractWeekday,
   getSection,
@@ -153,11 +154,11 @@ async function landScene(
 ): Promise<string> {
   const f = parseFields(body, SCENE_FIELDS);
   const hasScene = !(isBlankValue(f['现在']) && isBlankValue(f['地点']));
-  const dateRows = String(datesBlock || '')
+  const cleanDateRows = String(datesBlock || '')
     .split(/\r?\n/)
-    .map((x) => x.trim())
-    .filter((x) => x.includes('|'));
-  if (!hasScene && dateRows.length === 0) return '';
+    .map((x) => cleanDateTableRow(x))
+    .filter((x): x is { event: string; dateStr: string } => Boolean(x));
+  if (!hasScene && cleanDateRows.length === 0) return '';
 
   const scenePath = path.join(saveDir, 'scene.md');
   const oldText = await readTextSafe(scenePath);
@@ -195,12 +196,9 @@ async function landScene(
 
   let table = oldDateTable;
   const baseYear = gotIso ? Number.parseInt(gotIso.slice(0, 4), 10) : startIso ? Number.parseInt(startIso.slice(0, 4), 10) : 0;
-  for (const row of dateRows) {
-    const cells = row.split('|').map((x) => x.trim()).filter(Boolean);
-    const evName = cells[0] || '';
-    if (isBlankValue(evName) || table.includes(evName)) continue;
+  for (const { event: evName, dateStr: dStr } of cleanDateRows) {
+    if (table.includes(evName)) continue;
     if (!table) table = '| 事件 | 日期 | 第几天 |\n|---|---|---|';
-    const dStr = cells[1] || '';
     const dIso = parseDateIso(dStr, baseYear);
     const nth = dIso && startIso ? calcDayNumber(dIso, startIso) : null;
     table += `\n| ${evName} | ${dStr} | ${nth && nth >= 1 ? nth : ''} |`;

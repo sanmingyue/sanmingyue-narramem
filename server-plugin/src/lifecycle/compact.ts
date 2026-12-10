@@ -32,6 +32,18 @@ export async function listSingleTurnTimelines(saveDir: string): Promise<Timeline
   return out.sort((a, b) => a.turn - b.turn);
 }
 
+/**
+ * 仅统计尚未压缩的热单轮时间线字数（排除 T000 开场与已压缩历史区间文件），
+ * 防止百轮长局因已归档区间字数超阈值而退化为每 5~6 轮反复重压。
+ */
+export function uncompactedTimelineChars(singles: TimelineEntryFile[]): number {
+  let sum = 0;
+  for (const item of singles) {
+    if (item.turn > 0) sum += item.content.length;
+  }
+  return sum;
+}
+
 export async function totalTimelineChars(saveDir: string): Promise<number> {
   const tlDir = path.join(saveDir, 'timeline');
   if (!(await exists(tlDir))) return 0;
@@ -123,15 +135,15 @@ export async function maybeRunCompact(opts: {
   targetOverride?: Omit<AgentTarget, 'agentId'>;
   signal?: AbortSignal;
 }): Promise<{ ran: boolean; summary: string }> {
-  const singles = await listSingleTurnTimelines(opts.saveDir);
-  const totalChars = await totalTimelineChars(opts.saveDir);
+  const singles = (await listSingleTurnTimelines(opts.saveDir)).filter((x) => x.turn > 0);
+  const hotChars = uncompactedTimelineChars(singles);
   const coldCount = singles.length - COMPACT_KEEP_RECENT;
 
   if (!opts.force) {
-    if (totalChars < COMPACT_CHAR_THRESHOLD || coldCount < COMPACT_MIN_COLD_TURNS) {
+    if (hotChars < COMPACT_CHAR_THRESHOLD || coldCount < COMPACT_MIN_COLD_TURNS) {
       return {
         ran: false,
-        summary: `未达压缩阈值（当前 ${totalChars} 字，热轮外 ${Math.max(0, coldCount)} 轮）`,
+        summary: `未达压缩阈值（未压缩单轮 ${hotChars} 字，热轮外 ${Math.max(0, coldCount)} 轮）`,
       };
     }
   }
