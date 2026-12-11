@@ -4,6 +4,7 @@ import { apiRequest } from '../api/client';
 import CardHost from './CardHost.vue';
 import GenericStatusBar, { type GenericVarSchema } from './GenericStatusBar.vue';
 import NmIcon from './NmIcon.vue';
+import type { PersonaCardItem, StNativePersonaItem } from './PersonaManager.vue';
 import NmModal from './ui/NmModal.vue';
 import NmPopconfirm from './ui/NmPopconfirm.vue';
 import NmTooltip from './ui/NmTooltip.vue';
@@ -18,6 +19,8 @@ const props = defineProps<{
   varSchema?: GenericVarSchema | null;
   characters: Array<{ name: string; content: string; present: boolean }>;
   drawerPanels: Array<{ index: number; name: string; spot: string }>;
+  personaRoles?: PersonaCardItem[];
+  stPersonas?: StNativePersonaItem[];
   showClose?: boolean;
 }>();
 
@@ -42,6 +45,23 @@ const offscreenItems = ref<Array<{ title: string; body: string; turn: number }>>
 const busyJob = ref('');
 const editingLookChar = ref('');
 const lookDraft = ref({ 头发: '', 脸: '', 样子: '' });
+
+// 本局用户人设快照（支持局内随时切卡或微调，下轮立即可用）
+const savePersona = ref<{
+  userRole: string;
+  mode: 'character' | 'narrator';
+  summary: string;
+  body: string;
+  source: string;
+} | null>(null);
+const personaModalOpen = ref(false);
+const personaDraft = ref({
+  userRole: '',
+  mode: 'character' as 'character' | 'narrator',
+  summary: '',
+  body: '',
+  source: '',
+});
 
 // 本页世界书只读快查（无需切页进工坊）
 interface WorldbookEntryItem {
@@ -78,7 +98,7 @@ async function loadExtendedDrawerData() {
   if (!props.saveId) return;
   const seq = ++drawerLoadSeq;
   const sid = encodeURIComponent(props.saveId);
-  const [lc, lk, fv, bd, wb] = await Promise.all([
+  const [lc, lk, fv, bd, wb, sp] = await Promise.all([
     apiRequest<any>(`/saves/${sid}/lifecycle/status`).catch(() => null),
     apiRequest<any>(`/saves/${sid}/looks`).catch(() => ({ looks: {} })),
     apiRequest<any>(`/saves/${sid}/fav`).catch(() => ({ items: [] })),
@@ -86,6 +106,7 @@ async function loadExtendedDrawerData() {
     props.worldBook
       ? apiRequest<{ entries: WorldbookEntryItem[] }>(`/worlds/${encodeURIComponent(props.worldBook)}/entries`).catch(() => ({ entries: [] }))
       : Promise.resolve({ entries: [] }),
+    apiRequest<any>(`/saves/${sid}/persona`).catch(() => ({ persona: null })),
   ]);
   if (seq !== drawerLoadSeq) return;
   lifecycleInfo.value = lc;
@@ -93,6 +114,61 @@ async function loadExtendedDrawerData() {
   favItems.value = fv?.items || [];
   bedLayers.value = bd?.bed || null;
   wbEntries.value = wb?.entries || [];
+  savePersona.value = sp?.persona || null;
+}
+
+function openSavePersonaEditor() {
+  const cur = savePersona.value;
+  personaDraft.value = {
+    userRole: cur?.userRole || props.userRole || '玩家',
+    mode: cur?.mode === 'narrator' ? 'narrator' : 'character',
+    summary: cur?.summary || '',
+    body: cur?.body || '',
+    source: cur?.source || '',
+  };
+  personaModalOpen.value = true;
+}
+
+function applyTemplateToSavePersona(srcKey: string) {
+  personaDraft.value.source = srcKey;
+  if (srcKey.startsWith('narramem:')) {
+    const nm = srcKey.slice('narramem:'.length);
+    const hit = (props.personaRoles || []).find((r) => r.name === nm);
+    if (hit) {
+      personaDraft.value.userRole = hit.name;
+      personaDraft.value.mode = hit.mode;
+      personaDraft.value.summary = hit.summary || '';
+      personaDraft.value.body = hit.body || '';
+    }
+  } else if (srcKey.startsWith('st:')) {
+    const key = srcKey.slice('st:'.length);
+    const hit = (props.stPersonas || []).find((x) => x.avatarKey === key);
+    if (hit) {
+      personaDraft.value.userRole = hit.name;
+      personaDraft.value.mode = 'character';
+      personaDraft.value.summary = '';
+      personaDraft.value.body = hit.description || '';
+    }
+  }
+}
+
+async function commitSavePersona() {
+  if (!props.saveId || !personaDraft.value.userRole.trim()) {
+    emit('toast', '请填写本局角色称呼');
+    return;
+  }
+  try {
+    const res = await apiRequest<any>(`/saves/${encodeURIComponent(props.saveId)}/persona`, {
+      method: 'PUT',
+      body: personaDraft.value,
+    });
+    savePersona.value = res.persona;
+    personaModalOpen.value = false;
+    emit('toast', '本局用户人设已更新（下一轮生效，不影响其他存档）');
+    emit('refresh-save');
+  } catch (err: any) {
+    emit('toast', `保存本局人设失败：${err?.message || String(err)}`);
+  }
 }
 
 async function runMaintenance(kind: 'dream' | 'compact' | 'tidy' | 'persona' | 'advance' | 'offwriter') {
@@ -454,10 +530,42 @@ defineExpose({ reload: loadExtendedDrawerData, openWorldbookTab });
         </div>
       </template>
 
-      <!-- 4. 用户画像（自动记住你的表达偏好与角色倾向） -->
+      <!-- 4. 用户人设与长期画像（本局身份卡 + 自动记住你的表达偏好） -->
       <template v-else-if="activeTab === 'profile'">
-        <div class="flex items-center justify-between">
-          <div class="font-semibold" style="color: var(--accent)">用户画像</div>
+        <!-- 本局用户人设快照卡片 -->
+        <div class="nm-soft p-3 rounded-xl border space-y-1.5" style="border-color: var(--accent-line)">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-1.5 min-w-0">
+              <span class="font-semibold truncate" style="color: var(--fg-strong)">
+                本局人设：{{ savePersona?.userRole || userRole || '玩家' }}
+              </span>
+              <span
+                class="px-1.5 py-0.5 rounded text-[10px] shrink-0"
+                style="background: var(--accent-soft); color: var(--accent)"
+              >
+                {{ savePersona?.mode === 'narrator' ? '旁白/观察者' : '具体角色' }}
+              </span>
+            </div>
+            <button
+              data-testid="btn-edit-save-persona"
+              class="px-2 py-0.5 rounded-md border cursor-pointer text-[11px] shrink-0"
+              style="border-color: var(--accent-line); color: var(--accent)"
+              @click="openSavePersonaEditor"
+            >
+              切换 / 编辑
+            </button>
+          </div>
+          <div v-if="savePersona?.summary" class="text-[11px]" style="color: var(--fg)">{{ savePersona.summary }}</div>
+          <div v-if="savePersona?.body" class="text-[11px] line-clamp-3 leading-relaxed whitespace-pre-wrap" style="color: var(--fg-muted)">
+            {{ savePersona.body }}
+          </div>
+          <div v-else class="text-[11px]" style="color: var(--fg-muted)">
+            本局尚未填写详细人设（仅注入称呼）。点右上角「切换 / 编辑」可套用身份卡或补充设定。
+          </div>
+        </div>
+
+        <div class="flex items-center justify-between pt-1">
+          <div class="font-semibold" style="color: var(--accent)">自动演进 · 用户画像</div>
           <button
             class="px-2.5 py-1 rounded-lg nm-soft border cursor-pointer text-[11px]"
             :disabled="Boolean(busyJob)"
@@ -639,6 +747,73 @@ defineExpose({ reload: loadExtendedDrawerData, openWorldbookTab });
       @close="readingWbEntry = null"
     >
       <pre class="whitespace-pre-wrap text-xs leading-relaxed" style="font-family: var(--font-prose)">{{ readingWbEntry?.content }}</pre>
+    </NmModal>
+
+    <!-- L5 Modal：本局用户人设切换 / 微调 -->
+    <NmModal
+      :open="personaModalOpen"
+      title="本局用户人设"
+      subtitle="仅修改当前存档的生效人设（下一轮生效），不影响其他存档或原身份卡模板"
+      max-width="md"
+      @close="personaModalOpen = false"
+    >
+      <div class="space-y-3 text-xs">
+        <div v-if="(personaRoles && personaRoles.length > 0) || (stPersonas && stPersonas.length > 0)" class="space-y-1">
+          <label class="block" style="color: var(--fg-muted)">从身份卡库一键套用</label>
+          <select
+            :value="personaDraft.source"
+            class="w-full nm-soft border rounded-lg px-3 py-2"
+            @change="applyTemplateToSavePersona(($event.target as HTMLSelectElement).value)"
+          >
+            <option value="">保持当前自定义内容</option>
+            <optgroup v-if="personaRoles && personaRoles.length > 0" label="叙忆身份卡">
+              <option v-for="r in personaRoles" :key="r.name" :value="`narramem:${r.name}`">
+                {{ r.name }}（{{ r.mode === 'narrator' ? '旁白/观察者' : '具体角色' }}）
+              </option>
+            </optgroup>
+            <optgroup v-if="stPersonas && stPersonas.length > 0" label="原版酒馆人设">
+              <option v-for="sp in stPersonas" :key="sp.avatarKey" :value="`st:${sp.avatarKey}`">
+                酒馆人设：{{ sp.name }}
+              </option>
+            </optgroup>
+          </select>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <label class="space-y-1">
+            <span style="color: var(--fg-muted)">本局称呼</span>
+            <input v-model="personaDraft.userRole" class="w-full nm-soft border rounded-lg px-3 py-2" />
+          </label>
+          <label class="space-y-1">
+            <span style="color: var(--fg-muted)">身份模式</span>
+            <select v-model="personaDraft.mode" class="w-full nm-soft border rounded-lg px-3 py-2">
+              <option value="character">具体角色</option>
+              <option value="narrator">旁白 / 观察者</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="block space-y-1">
+          <span style="color: var(--fg-muted)">一句话简介（选填）</span>
+          <input v-model="personaDraft.summary" class="w-full nm-soft border rounded-lg px-3 py-2" />
+        </label>
+
+        <label class="block space-y-1">
+          <span style="color: var(--fg-muted)">完整人设正文</span>
+          <textarea
+            v-model="personaDraft.body"
+            rows="7"
+            placeholder="外貌、性格、行事习惯、禁区与底线…"
+            class="w-full nm-soft border rounded-lg p-2.5 leading-relaxed"
+          ></textarea>
+        </label>
+      </div>
+      <template #footer>
+        <button class="px-3 py-1.5 rounded-lg border text-xs cursor-pointer" style="border-color: var(--border)" @click="personaModalOpen = false">取消</button>
+        <button class="px-4 py-1.5 rounded-lg text-xs font-semibold cursor-pointer" style="background: var(--accent); color: var(--accent-ink)" @click="commitSavePersona">
+          保存本局人设
+        </button>
+      </template>
     </NmModal>
   </aside>
 </template>

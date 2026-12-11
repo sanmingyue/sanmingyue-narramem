@@ -59,6 +59,7 @@ import { readCardMeta, readSaveConfig, scanWorldCardFiles } from '../world/world
 import { RunBuffer } from './run-buffer.js';
 import { collectManagedRegexScripts, readUserScripts } from './extensions-store.js';
 import { runOutboundMessageScripts } from './outbound-script-runner.js';
+import { formatUserPersonaBlock, resolveSaveUserPersona } from './persona-store.js';
 import { landAll, readPresentNames, readSceneMeta, readSceneNow } from './scribe-lander.js';
 import {
   appendLedger,
@@ -196,8 +197,11 @@ async function listArchiveCharNames(saveDir: string): Promise<string[]> {
 async function buildDynamicWriterFeed(opts: {
   saveDir: string;
   worldDir: string;
+  userNarramemRoot: string;
+  userDirs?: StUserDirectories;
   turn: number;
   userRole: string;
+  roleSource?: string;
   inputText: string;
   tier: number;
   note?: string;
@@ -234,11 +238,18 @@ async function buildDynamicWriterFeed(opts: {
   const { hits } = matchWorldHits(cards, `${opts.inputText}\n${sceneNow}`, varState, opts.tier);
   const seenWorldFiles = hits.map((h) => h.relPath);
 
-  // 玩家身份卡 + 梦呓（过滤掉「｜不要」墓碑行与说明头部）
-  const dreamMd = (await renderDreamForWriter(opts.saveDir)).trim();
-  const personaParts = [`当前玩家角色名：${opts.userRole}`];
-  if (dreamMd) personaParts.push(`<他怎么表达>\n${dreamMd}\n</他怎么表达>`);
-  const personaWithDream = `<用户角色>\n${personaParts.join('\n\n')}\n</用户角色>`;
+  // 玩家身份卡（本局人设快照 / 叙忆身份卡库 / ST 原版人设）+ 梦呓（过滤掉「｜不要」墓碑行与说明头部）
+  const [dreamMd, resolvedPersona] = await Promise.all([
+    renderDreamForWriter(opts.saveDir).then((s) => s.trim()),
+    resolveSaveUserPersona({
+      saveDir: opts.saveDir,
+      userNarramemRoot: opts.userNarramemRoot,
+      userDirs: opts.userDirs,
+      userRole: opts.userRole,
+      roleSource: opts.roleSource,
+    }),
+  ]);
+  const personaWithDream = formatUserPersonaBlock(resolvedPersona, dreamMd);
 
   // 拼 <本局> 动态喂料
   const blocks: string[] = [];
@@ -661,8 +672,11 @@ export class TurnOrchestrator {
       const feed = await buildDynamicWriterFeed({
         saveDir,
         worldDir,
+        userNarramemRoot: params.userNarramemRoot,
+        userDirs: params.userDirs,
         turn,
         userRole: cfg.userRole,
+        roleSource: cfg.roleSource,
         inputText,
         tier,
         note: params.note,
@@ -1077,8 +1091,11 @@ export class TurnOrchestrator {
     const feed = await buildDynamicWriterFeed({
       saveDir,
       worldDir,
+      userNarramemRoot: params.userNarramemRoot,
+      userDirs: params.userDirs,
       turn,
       userRole: cfg.userRole,
+      roleSource: cfg.roleSource,
       inputText,
       tier,
     });

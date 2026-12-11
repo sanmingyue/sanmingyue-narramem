@@ -15,6 +15,7 @@ import ChannelManager from './components/ChannelManager.vue';
 import GenericStatusBar, { type GenericVarSchema } from './components/GenericStatusBar.vue';
 import LifecycleDrawer from './components/LifecycleDrawer.vue';
 import NmIcon from './components/NmIcon.vue';
+import PersonaManager, { type PersonaCardItem, type PersonasPayload, type StNativePersonaItem } from './components/PersonaManager.vue';
 import PresetManager, { type PresetSummaryItem } from './components/PresetManager.vue';
 import PromptPreviewModal from './components/PromptPreviewModal.vue';
 import RegexHtmlFrame from './components/RegexHtmlFrame.vue';
@@ -177,9 +178,18 @@ const lensHerChar = ref('');
 const turnIllusUrls = ref<Record<string, { url: string; seed: number; caption?: string }[]>>({});
 const drawingTurn = ref<number | null>(null);
 
+// 用户人设 / 我的身份卡
+const personaRoles = ref<PersonaCardItem[]>([]);
+const defaultPersonaName = ref('');
+const stNativePersonas = ref<StNativePersonaItem[]>([]);
+
 // 新建对话表单
 const newWorld = ref('');
 const newRole = ref('沈渡');
+const newRoleSource = ref(''); // '' | 'narramem:<name>' | 'st:<avatarKey>'
+const newRoleMode = ref<'character' | 'narrator'>('character');
+const newRoleSummary = ref('');
+const newRoleBody = ref('');
 const newOpening = ref('');
 
 // NovelAI 生图设置
@@ -526,13 +536,14 @@ async function scrollToBottom() {
 async function refreshAll(autoOpenFirst = true) {
   errorBanner.value = '';
   try {
-    const [k, w, s, p, e, n] = await Promise.all([
+    const [k, w, s, p, e, n, pr] = await Promise.all([
       apiRequest<any>('/kernel/status'),
       apiRequest<any>('/worlds'),
       apiRequest<any>('/saves'),
       apiRequest<any>('/st-presets'),
       apiRequest<any>('/gateway/engines'),
       apiRequest<any>('/visual/nai-config').catch(() => null),
+      apiRequest<PersonasPayload>('/personas').catch(() => ({ roles: [], defaultRole: '', stPersonas: [] })),
     ]);
     kernel.value = k;
     worlds.value = w.worlds || [];
@@ -541,6 +552,7 @@ async function refreshAll(autoOpenFirst = true) {
     activeCards.value = s.activeCards || w.activeCards || [];
     stPresets.value = p.presets || [];
     engineInfo.value = e;
+    applyPersonasState(pr);
     if (n?.config) {
       naiConfig.value = { ...naiConfig.value, ...n.config, token: '' };
       naiWarning.value = n.freeTierWarning || '';
@@ -562,6 +574,50 @@ async function refreshAll(autoOpenFirst = true) {
   } catch (err: any) {
     errorBanner.value = `初始化失败：${err?.message || String(err)}`;
   }
+}
+
+function applyPersonasState(pr?: PersonasPayload | null) {
+  if (!pr) return;
+  personaRoles.value = pr.roles || [];
+  defaultPersonaName.value = pr.defaultRole || '';
+  stNativePersonas.value = pr.stPersonas || [];
+  // 若开新局尚未选过身份卡且用户配置了默认身份卡，自动预选！
+  if (!newRoleSource.value) {
+    if (defaultPersonaName.value) {
+      selectNewGamePersona(`narramem:${defaultPersonaName.value}`);
+    } else if (stNativePersonas.value.some((x) => x.isDefault)) {
+      const defSt = stNativePersonas.value.find((x) => x.isDefault)!;
+      selectNewGamePersona(`st:${defSt.avatarKey}`);
+    }
+  }
+}
+
+function selectNewGamePersona(srcKey: string) {
+  newRoleSource.value = srcKey;
+  if (srcKey.startsWith('narramem:')) {
+    const nm = srcKey.slice('narramem:'.length);
+    const hit = personaRoles.value.find((r) => r.name === nm);
+    if (hit) {
+      newRole.value = hit.name;
+      newRoleMode.value = hit.mode;
+      newRoleSummary.value = hit.summary || '';
+      newRoleBody.value = hit.body || '';
+      return;
+    }
+  } else if (srcKey.startsWith('st:')) {
+    const key = srcKey.slice('st:'.length);
+    const hit = stNativePersonas.value.find((x) => x.avatarKey === key);
+    if (hit) {
+      newRole.value = hit.name;
+      newRoleMode.value = 'character';
+      newRoleSummary.value = '';
+      newRoleBody.value = hit.description || '';
+      return;
+    }
+  }
+  newRoleMode.value = 'character';
+  newRoleSummary.value = '';
+  newRoleBody.value = '';
 }
 
 function onSelectPreset(name: string) {
@@ -732,6 +788,10 @@ async function createNewSave() {
       body: {
         worldName: newWorld.value,
         userRole: newRole.value.trim(),
+        roleSource: newRoleSource.value || undefined,
+        roleMode: newRoleMode.value,
+        roleSummary: newRoleSummary.value.trim() || undefined,
+        roleBody: newRoleBody.value.trim() || undefined,
         openingName: newOpening.value || undefined,
       },
     });
@@ -2237,6 +2297,8 @@ onBeforeUnmount(() => {
               :var-schema="varSchema"
               :characters="characters"
               :drawer-panels="drawerPanels"
+              :persona-roles="personaRoles"
+              :st-personas="stNativePersonas"
               show-close
               @close="showDrawer = false"
               @open-studio="openStudioPage($event)"
@@ -2258,6 +2320,8 @@ onBeforeUnmount(() => {
             :var-schema="varSchema"
             :characters="characters"
             :drawer-panels="drawerPanels"
+            :persona-roles="personaRoles"
+            :st-personas="stNativePersonas"
             @open-studio="openStudioPage($event)"
             @refresh-save="openSave(currentSaveId)"
             @toast="(m) => showToast(m, 'info')"
@@ -2416,7 +2480,13 @@ onBeforeUnmount(() => {
             </div>
           </section>
 
-          <!-- 2. 多渠道 API、分槽位策略与后台并发 -->
+          <!-- 2. 用户人设（我的身份卡） -->
+          <PersonaManager
+            @updated="applyPersonasState($event)"
+            @toast="({ text, tone }) => showToast(text, tone || 'info')"
+          />
+
+          <!-- 3. 多渠道 API、分槽位策略与后台并发 -->
           <ChannelManager
             @updated="engineInfo = $event"
             @toast="({ text, tone }) => showToast(text, tone || 'info')"
@@ -2590,7 +2660,7 @@ onBeforeUnmount(() => {
       :open="showNewGameModal"
       title="开启新对话"
       subtitle="直接加载角色卡开场白与初始状态，不消耗模型额度"
-      max-width="sm"
+      max-width="md"
       @close="showNewGameModal = false"
     >
       <div class="space-y-3 text-xs">
@@ -2608,10 +2678,65 @@ onBeforeUnmount(() => {
             <option v-for="op in selectedWorldObj.openings" :key="op" :value="op">{{ op }}</option>
           </select>
         </div>
-        <div>
-          <label class="block mb-1" style="color: var(--fg-muted)">你的角色称呼（自动替换 {{ '{' }}{{ '{' }}user{{ '}' }}{{ '}' }}）</label>
-          <input v-model="newRole" class="w-full nm-soft border rounded-lg px-3 py-2" />
+
+        <!-- 用户人设 / 我的身份卡选择 -->
+        <div class="space-y-1.5 pt-1 border-t" style="border-color: var(--border)">
+          <div class="flex items-center justify-between gap-2">
+            <label style="color: var(--fg-muted)">选择用户人设 / 身份卡</label>
+            <button
+              type="button"
+              class="text-[11px] underline cursor-pointer"
+              style="color: var(--accent)"
+              @click="showNewGameModal = false; nav = 'settings'"
+            >
+              管理身份卡
+            </button>
+          </div>
+          <select
+            data-testid="new-game-persona-select"
+            :value="newRoleSource"
+            class="w-full nm-soft border rounded-lg px-3 py-2"
+            @change="selectNewGamePersona(($event.target as HTMLSelectElement).value)"
+          >
+            <option value="">临时手填称呼（不绑定身份卡）</option>
+            <optgroup v-if="personaRoles.length > 0" label="叙忆身份卡">
+              <option v-for="r in personaRoles" :key="r.name" :value="`narramem:${r.name}`">
+                {{ r.name }}{{ r.isDefault ? '（默认）' : '' }} · {{ r.mode === 'narrator' ? '旁白/观察者' : '具体角色' }}{{ r.summary ? ` — ${r.summary}` : '' }}
+              </option>
+            </optgroup>
+            <optgroup v-if="stNativePersonas.length > 0" label="原版酒馆人设">
+              <option v-for="sp in stNativePersonas" :key="sp.avatarKey" :value="`st:${sp.avatarKey}`">
+                酒馆人设：{{ sp.name }}{{ sp.isDefault ? '（默认）' : '' }}
+              </option>
+            </optgroup>
+          </select>
         </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <div>
+            <label class="block mb-1" style="color: var(--fg-muted)">本局称呼（替换 {{ '{' }}{{ '{' }}user{{ '}' }}{{ '}' }}）</label>
+            <input v-model="newRole" class="w-full nm-soft border rounded-lg px-3 py-2" />
+          </div>
+          <div>
+            <label class="block mb-1" style="color: var(--fg-muted)">身份模式</label>
+            <select v-model="newRoleMode" class="w-full nm-soft border rounded-lg px-3 py-2">
+              <option value="character">具体角色（亲自入场互动）</option>
+              <option value="narrator">旁白 / 观察者（不强行入场）</option>
+            </select>
+          </div>
+        </div>
+
+        <details :open="Boolean(newRoleBody)" class="nm-soft border rounded-xl p-2.5" style="border-color: var(--border)">
+          <summary class="cursor-pointer select-none text-[11px]" style="color: var(--fg-muted)">
+            {{ newRoleBody ? `本局注入人设正文（${newRoleBody.length} 字，可微调）` : '展开补充本局临时人设设定（选填）' }}
+          </summary>
+          <textarea
+            v-model="newRoleBody"
+            rows="4"
+            placeholder="外貌、性格、行事习惯、底线等（仅影响本局，不改原身份卡）…"
+            class="w-full mt-2 nm-surface border rounded-lg p-2 text-[11.5px] leading-relaxed"
+          ></textarea>
+        </details>
       </div>
       <template #footer>
         <button class="px-3.5 py-1.5 rounded-lg border text-xs cursor-pointer" style="border-color: var(--border)" @click="showNewGameModal = false">取消</button>

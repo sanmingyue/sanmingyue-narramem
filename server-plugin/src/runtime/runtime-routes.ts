@@ -33,6 +33,17 @@ import {
   updateUserScript,
 } from './extensions-store.js';
 import {
+  deleteNarramemPersona,
+  listNarramemPersonas,
+  listStNativePersonas,
+  readNarramemPersona,
+  resolveSaveUserPersona,
+  saveNarramemPersona,
+  setDefaultPersonaName,
+  writeSaveUserPersona,
+  type PersonaMode,
+} from './persona-store.js';
+import {
   readPlayActivity,
   removeSaveActivity,
   touchSaveActivity,
@@ -350,12 +361,37 @@ export function registerRuntimeRoutes(
     }
   });
 
-  // 3. 零 Token 开新局建档（自动记录 MRU 活动）
+  // 3. 零 Token 开新局建档（自动记录 MRU 活动 + 落地本局用户人设快照）
   router.post('/saves/bootstrap', async (req: Request, res: Response) => {
     try {
-      const root = getUserNarramemRoot(req as unknown as StRequestLike, opts.dataRoot);
-      const { worldName, userRole, roleSource, openingName, saveId } = req.body || {};
+      const stReq = req as unknown as StRequestLike;
+      const root = getUserNarramemRoot(stReq, opts.dataRoot);
+      const { worldName, userRole, roleSource, roleMode, roleSummary, roleBody, openingName, saveId } = req.body || {};
       const out = await bootstrapSave(root, { worldName, userRole, roleSource, openingName, saveId });
+      // 若选择了身份卡或提供了人设正文，立即固化本局人设快照 `<saveDir>/玩家人设.md`
+      if (roleBody || roleMode === 'narrator' || roleSource) {
+        const resolved = await resolveSaveUserPersona({
+          saveDir: out.saveDir,
+          userNarramemRoot: root,
+          userDirs: stReq.user?.directories,
+          userRole: String(userRole || ''),
+          roleSource: roleSource ? String(roleSource) : '',
+        });
+        const finalBody = typeof roleBody === 'string' && roleBody.trim() ? roleBody.trim() : resolved.body;
+        const finalMode: PersonaMode =
+          roleMode === 'narrator' || roleMode === 'character' ? roleMode : resolved.mode;
+        const finalSummary =
+          typeof roleSummary === 'string' && roleSummary.trim() ? roleSummary.trim() : resolved.summary;
+        if (finalBody || finalMode === 'narrator') {
+          await writeSaveUserPersona(out.saveDir, {
+            userRole: String(userRole || resolved.userRole || '玩家'),
+            mode: finalMode,
+            summary: finalSummary,
+            body: finalBody,
+            source: roleSource ? String(roleSource) : resolved.source,
+          });
+        }
+      }
       await touchSaveActivity(root, {
         saveId: out.saveId,
         worldBook: String(worldName || ''),
@@ -1160,6 +1196,167 @@ export function registerRuntimeRoutes(
       const root = getUserNarramemRoot(req as unknown as StRequestLike, opts.dataRoot);
       const deleted = await deleteUserScript(root, String(req.params.id || ''));
       res.json({ ok: true, deleted });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  // ============================================================================
+  // 14. 用户人设 / 我的身份卡管理（承接新酒馆逻辑 + 无损同步 ST 原版人设 + 局内随时换卡）
+  // ============================================================================
+
+  // 14a. 列出全部叙忆身份卡 + 默认身份卡 + 原版 ST 用户人设
+  router.get('/personas', async (req: Request, res: Response) => {
+    try {
+      const stReq = req as unknown as StRequestLike;
+      const root = getUserNarramemRoot(stReq, opts.dataRoot);
+      const [{ roles, defaultRole }, stPersonas] = await Promise.all([
+        listNarramemPersonas(root),
+        listStNativePersonas(stReq.user?.directories),
+      ]);
+      res.json({ ok: true, roles, defaultRole, stPersonas });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  // 14b. 读取单张叙忆身份卡详情
+  router.get('/personas/:name', async (req: Request, res: Response) => {
+    try {
+      const root = getUserNarramemRoot(req as unknown as StRequestLike, opts.dataRoot);
+      const card = await readNarramemPersona(root, decodeURIComponent(String(req.params.name || '')));
+      if (!card) {
+        res.status(404).json({ ok: false, message: '未找到该身份卡' });
+        return;
+      }
+      res.json({ ok: true, role: card });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  // 14c. 新建或更新叙忆身份卡（支持改名与设为默认）
+  router.post('/personas', async (req: Request, res: Response) => {
+    try {
+      const stReq = req as unknown as StRequestLike;
+      const root = getUserNarramemRoot(stReq, opts.dataRoot);
+      const body = req.body || {};
+      const saved = await saveNarramemPersona(root, {
+        name: String(body.name || ''),
+        mode: body.mode === 'narrator' ? 'narrator' : 'character',
+        summary: String(body.summary || ''),
+        body: String(body.body || ''),
+        overwrite: Boolean(body.overwrite),
+        renameFrom: body.renameFrom ? String(body.renameFrom) : undefined,
+        setDefault: Boolean(body.setDefault),
+      });
+      const { roles, defaultRole } = await listNarramemPersonas(root);
+      res.json({ ok: true, role: saved, roles, defaultRole });
+    } catch (err: any) {
+      const status = err instanceof NarramemError ? err.status : 400;
+      res.status(status).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  // 14d. 设为/取消默认身份卡
+  router.post('/personas/default', async (req: Request, res: Response) => {
+    try {
+      const root = getUserNarramemRoot(req as unknown as StRequestLike, opts.dataRoot);
+      const defaultRole = await setDefaultPersonaName(root, String(req.body?.name || ''));
+      const { roles } = await listNarramemPersonas(root);
+      res.json({ ok: true, defaultRole, roles });
+    } catch (err: any) {
+      const status = err instanceof NarramemError ? err.status : 400;
+      res.status(status).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  // 14e. 一键将原版 SillyTavern 用户人设导入为叙忆身份卡（不修改原版 settings.json）
+  router.post('/personas/import-st', async (req: Request, res: Response) => {
+    try {
+      const stReq = req as unknown as StRequestLike;
+      const root = getUserNarramemRoot(stReq, opts.dataRoot);
+      const avatarKey = String(req.body?.avatarKey || '').trim();
+      const stList = await listStNativePersonas(stReq.user?.directories);
+      const hit = stList.find((x) => x.avatarKey === avatarKey);
+      if (!hit) {
+        res.status(404).json({ ok: false, message: '未找到对应的原版酒馆人设' });
+        return;
+      }
+      const targetName = String(req.body?.name || hit.name || '酒馆人设').trim();
+      const bodyText = hit.description || `名字：${hit.name}（从原版 SillyTavern 人设导入）`;
+      const saved = await saveNarramemPersona(root, {
+        name: targetName,
+        mode: 'character',
+        summary: hit.description ? hit.description.replace(/\s+/g, ' ').slice(0, 36) : '从原版酒馆导入',
+        body: bodyText,
+        overwrite: true,
+        setDefault: Boolean(req.body?.setDefault),
+      });
+      const { roles, defaultRole } = await listNarramemPersonas(root);
+      res.json({ ok: true, role: saved, roles, defaultRole });
+    } catch (err: any) {
+      const status = err instanceof NarramemError ? err.status : 400;
+      res.status(status).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  // 14f. 删除指定叙忆身份卡
+  router.delete('/personas/:name', async (req: Request, res: Response) => {
+    try {
+      const root = getUserNarramemRoot(req as unknown as StRequestLike, opts.dataRoot);
+      const deleted = await deleteNarramemPersona(root, decodeURIComponent(String(req.params.name || '')));
+      const { roles, defaultRole } = await listNarramemPersonas(root);
+      res.json({ ok: true, deleted, roles, defaultRole });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  // 14g. 读取/更新当前存档生效的独立人设快照（支持局内随时换卡或微调，下一轮立即生效）
+  router.get('/saves/:saveId/persona', async (req: Request, res: Response) => {
+    try {
+      const stReq = req as unknown as StRequestLike;
+      const root = getUserNarramemRoot(stReq, opts.dataRoot);
+      const saveDir = path.join(root, 'saves', sanitizeSegment(req.params.saveId || '', 50));
+      if (!(await exists(saveDir))) {
+        res.status(404).json({ ok: false, message: '存档不存在' });
+        return;
+      }
+      const cfg = await readSaveConfig(saveDir);
+      const persona = await resolveSaveUserPersona({
+        saveDir,
+        userNarramemRoot: root,
+        userDirs: stReq.user?.directories,
+        userRole: cfg.userRole,
+        roleSource: cfg.roleSource,
+      });
+      res.json({ ok: true, persona });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  router.put('/saves/:saveId/persona', async (req: Request, res: Response) => {
+    try {
+      const stReq = req as unknown as StRequestLike;
+      const root = getUserNarramemRoot(stReq, opts.dataRoot);
+      const saveDir = path.join(root, 'saves', sanitizeSegment(req.params.saveId || '', 50));
+      if (!(await exists(saveDir))) {
+        res.status(404).json({ ok: false, message: '存档不存在' });
+        return;
+      }
+      const cfg = await readSaveConfig(saveDir);
+      const body = req.body || {};
+      const nextRole = String(body.userRole || cfg.userRole || '玩家').trim();
+      const saved = await writeSaveUserPersona(saveDir, {
+        userRole: nextRole,
+        mode: body.mode === 'narrator' ? 'narrator' : 'character',
+        summary: String(body.summary || ''),
+        body: String(body.body || ''),
+        source: String(body.source || ''),
+      });
+      res.json({ ok: true, persona: saved });
     } catch (err: any) {
       res.status(400).json({ ok: false, message: err?.message || String(err) });
     }
