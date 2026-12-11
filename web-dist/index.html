@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="ink">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#0f1013" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>叙忆 · Narramem</title>
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('nm_theme') || 'ink';
+          if (['ink', 'warm', 'paper', 'auto'].indexOf(t) < 0) t = 'ink';
+          var eff = t === 'auto'
+            ? (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'paper' : 'ink')
+            : t;
+          document.documentElement.setAttribute('data-theme', eff);
+          var cs = eff === 'paper' ? 'light' : 'dark';
+          var m = document.querySelector('meta[name="color-scheme"]');
+          if (m) m.setAttribute('content', cs);
+          var tc = eff === 'paper' ? '#f4f1ea' : (eff === 'warm' ? '#161311' : '#0f1013');
+          var mt = document.querySelector('meta[name="theme-color"]');
+          if (mt) mt.setAttribute('content', tc);
+          var sz = parseFloat(localStorage.getItem('nm_font') || '');
+          if (sz >= 13 && sz <= 24) document.documentElement.style.setProperty('--said', sz + 'px');
+          var lh = parseFloat(localStorage.getItem('nm_lh') || '');
+          if (lh >= 1.45 && lh <= 2.3) document.documentElement.style.setProperty('--said-lh', String(lh));
+          var rw = parseInt(localStorage.getItem('nm_readw') || '', 10);
+          if (rw >= 580 && rw <= 1040) document.documentElement.style.setProperty('--read-w', rw + 'px');
+        } catch (e) {}
+      })();
+    </script>
+    <script type="module" crossorigin src="/api/plugins/narramem/app/assets/index-BRAeUyXt.js"></script>
+    <link rel="stylesheet" crossorigin href="/api/plugins/narramem/app/assets/index-8xRXUz2A.css">
+  </head>
+  <body>
+    <div id="app"></div>
+  </body>
+</html>

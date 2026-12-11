@@ -1,0 +1,1 @@
+{"version":3,"file":"runtime-routes.d.ts","sourceRoot":"","sources":["../../src/runtime/runtime-routes.ts"],"names":[],"mappings":"AAEA,OAAO,KAAK,EAAE,MAAM,EAAqB,MAAM,SAAS,CAAC;AA6DzD,OAAO,KAAK,EAAuB,gBAAgB,EAAE,MAAM,kBAAkB,CAAC;AAwC9E,wBAAgB,qBAAqB,CACnC,MAAM,EAAE,MAAM,EACd,YAAY,EAAE,gBAAgB,EAC9B,IAAI,GAAE;IAAE,QAAQ,CAAC,EAAE,MAAM,CAAA;CAAO,GAC/B,IAAI,CAwuCN"}

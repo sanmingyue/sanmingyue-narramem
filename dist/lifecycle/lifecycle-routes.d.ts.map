@@ -1,0 +1,1 @@
+{"version":3,"file":"lifecycle-routes.d.ts","sourceRoot":"","sources":["../../src/lifecycle/lifecycle-routes.ts"],"names":[],"mappings":"AACA,OAAO,KAAK,EAAE,MAAM,EAAqB,MAAM,SAAS,CAAC;AAMzD,OAAO,KAAK,EAAoB,cAAc,EAAE,MAAM,sBAAsB,CAAC;AAM7E,wBAAgB,uBAAuB,CACrC,MAAM,EAAE,MAAM,EACd,SAAS,EAAE,cAAc,EACzB,IAAI,GAAE;IAAE,QAAQ,CAAC,EAAE,MAAM,CAAA;CAAO,GAC/B,IAAI,CAkJN"}

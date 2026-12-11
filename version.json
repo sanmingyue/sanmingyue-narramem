@@ -1,0 +1,9 @@
+{
+  "version": "0.1.0",
+  "commit": "b0556be8c9c9bde705951615fef644f9f7fe8f33",
+  "commitShort": "b0556be",
+  "message": "feat: sync append/anti-dup illustration engine and add 5-step visual ST legacy card migration wizard",
+  "builtAt": "2026-12-11T14:31:49.082Z",
+  "repo": "sanmingyue/sanmingyue-narramem",
+  "branch": "dist-plugin"
+}

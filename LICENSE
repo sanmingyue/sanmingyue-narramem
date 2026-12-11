@@ -1,0 +1,28 @@
+Narramem (叙忆) Open Source & Memory Architecture Attribution License
+Copyright (c) 2026 三明月 (sanmingyue). All Rights Reserved.
+
+1. 原创归属与核心声明（Original Authorship & "Narramem / 叙忆" Memory Architecture）
+   「叙忆（Narramem）」原创记忆架构（包括但不限于：三轨并发誊录引擎、六组白名单结构化落盘、
+   用户画像自动归纳、时间线压缩与归档、长局整理与两步哨兵回滚、局部缺失补算、60 轮精准快照回退、
+   以及与结构化变量树的联动协议）由原作者「三明月 (sanmingyue)」独立原创设计并享有全部知识产权。
+
+   The "Narramem (叙忆)" memory architecture (including its three-track concurrent scribe
+   engine, six-group allowlisted state landing, automatic user-profile synthesis, timeline
+   compaction, long-session tidying with rollback, partial retry ledger, 60-turn snapshot
+   rewind, and structured variable tree protocol) is originally designed and owned by
+   三明月 (sanmingyue).
+
+2. 开源边界与强制署名（Open-Source Scope & Mandatory Attribution）
+   - 允许个人与开发者免费下载、安装、学习本项目的酒馆移植框架与前端代码（非商业用途）。
+   - **强制署名红线**：任何对「叙忆（Narramem）」记忆结构及其核心设计的引用、适配、二次开发、
+     论文/文章介绍或展示，**必须显著标注原作者「三明月 (sanmingyue)」及「叙忆（Narramem）原创记忆架构」署名**，
+     严禁删除、隐藏、模糊或篡改原作者署名与版权声明。
+   - **核心记忆结构保护**：未经原作者「三明月 (sanmingyue)」事先书面授权，严禁将「叙忆（Narramem）」
+     记忆架构用于任何商业化产品、收费服务、盈利部署、闭源套壳、或以他人名义重新包装发布。
+
+3. 第三方宿主独立声明（Third-Party Host Independence）
+   本项目为完全独立原创的插件与前端系统，不包含亦不分发任何 SillyTavern 源代码。
+   使用者需自行合法获取并安装宿主软件。
+
+4. 免责声明（Disclaimer）
+   本软件按“原样（AS IS）”提供，不附带任何明示或暗示的担保。使用者自行承担使用风险。
