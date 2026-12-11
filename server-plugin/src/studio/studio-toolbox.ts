@@ -622,20 +622,25 @@ export class StudioToolbox {
       return '【当前状态】作者还没有选定具体角色卡（正在自由聊想法阶段）。你可以先和作者讨论创意，待方向明确时直接调用建卡工具新建角色卡并开始写文件。';
     }
     const files = await this.listFiles();
-    const parts: string[] = [`【当前角色卡：${this.worldName}】\n文件清单：\n${files.message}`];
+    const fileLines = files.message.split('\n');
+    const fileListSummary =
+      fileLines.length > 60
+        ? `${fileLines.slice(0, 60).join('\n')}\n…（共 ${files.count} 份文件，可用 list_files / search_files 查看其余）`
+        : files.message;
+    const parts: string[] = [`【当前角色卡：${this.worldName}】\n文件清单：\n${fileListSummary.slice(0, 4200)}`];
 
     // 若有 _原卡.json，附带一行精简提示，不塞原文
     const hasRaw = await exists(path.join(this.worldDir, '_原卡.json'));
     if (hasRaw) {
       const legacySummary = await this.readLegacyCard('');
       if (legacySummary.ok) {
-        parts.push(`【旧酒馆原卡摘要（如需详读某块请用原卡检索工具）】\n${legacySummary.message.slice(0, 2200)}`);
+        parts.push(`【旧酒馆原卡摘要（如需详读某块请用原卡检索工具）】\n${legacySummary.message.slice(0, 1800)}`);
       }
     }
 
     // 带入作者正在中栏查看的文件及选中片段
     if (watchingFile) {
-      const wf = await this.readFile(watchingFile, 0, 12000);
+      const wf = await this.readFile(watchingFile, 0, 8000);
       if (wf.ok) {
         let block = `【作者当前在中栏查看的文件：${watchingFile}】\n${wf.message}`;
         if (selectedText && selectedText.trim()) {

@@ -65,6 +65,23 @@ function decodePngTextChunks(buf: Buffer): Record<string, string> {
           // ignore malformed zTXt
         }
       }
+    } else if (type === 'iTXt') {
+      // iTXt: keyword \0 compressionFlag(1) compressionMethod(1) languageTag \0 translatedKeyword \0 text
+      const nul1 = chunkData.indexOf(0);
+      if (nul1 > 0 && nul1 + 3 <= chunkData.length) {
+        const keyword = chunkData.subarray(0, nul1).toString('latin1');
+        const compFlag = chunkData[nul1 + 1] || 0;
+        const nul2 = chunkData.indexOf(0, nul1 + 3);
+        const nul3 = nul2 >= 0 ? chunkData.indexOf(0, nul2 + 1) : -1;
+        if (nul3 >= 0 && nul3 + 1 <= chunkData.length) {
+          const rawVal = chunkData.subarray(nul3 + 1);
+          try {
+            out[keyword] = compFlag === 1 ? zlib.inflateSync(rawVal).toString('utf8') : rawVal.toString('utf8');
+          } catch {
+            // ignore malformed iTXt
+          }
+        }
+      }
     } else if (type === 'IEND') {
       break;
     }

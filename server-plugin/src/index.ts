@@ -47,6 +47,9 @@ export async function init(router: Router): Promise<void> {
   };
   activeRuntime = runtime;
 
+  // 放宽插件路由 JSON 体上限（大 PNG 角色卡 base64 上传可达 20~40MB，避免触发 413 Payload Too Large）
+  router.use(express.json({ limit: '50mb' }));
+
   // 1. M01 内核状态、单针接管与 100% 还原路由
   registerKernelRoutes(router);
 

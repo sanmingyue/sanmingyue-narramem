@@ -4,6 +4,14 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import { landLookBlock, patchLookManually, readLook, readLookSummaryForWriter, renderLookForIllus } from './designer.js';
+import {
+  deleteIllusBlock,
+  formatExistingIllusSummary,
+  formatParagraphsForIllus,
+  readIllusList,
+  saveMoreIllus,
+  savePrimaryIllus,
+} from './illus-director.js';
 import { extractImageFromResponse, NaiImageBackend } from './image-gateway.js';
 import {
   buildNaiPayload,
@@ -183,5 +191,45 @@ characters:
     expect(r2.cached).toBe(true);
     expect(r3.cached).toBe(true);
     expect(r2.buffer.equals(fakePng)).toBe(true);
+  });
+
+  it('appends manual illustrations without overwriting, formats anti-dup summary, and deletes single block', async () => {
+    const saveDir = await makeTempSave();
+    const primary = await savePrimaryIllus(saveDir, 3, {
+      段: 2,
+      seed: 1001,
+      caption: '第二段抬头望来',
+      positive: 'pov, 1girl, looking at viewer',
+    });
+    expect(primary.seed).toBe(1001);
+
+    const added1 = await saveMoreIllus(saveDir, 3, [
+      { 段: 1, seed: 2001, caption: '第一段推门', positive: '1girl, opening door' },
+      { 段: 3, seed: 2002, caption: '第三段递茶', positive: '1girl, pouring tea' },
+    ]);
+    expect(added1.length).toBe(2);
+    expect((await readIllusList(saveDir, 3)).map((x) => x.seed)).toEqual([1001, 2001, 2002]);
+
+    // 再次生成追加，不得覆盖前 3 张
+    const added2 = await saveMoreIllus(saveDir, 3, [
+      { 段: 4, seed: 2003, caption: '第四段回眸', positive: '1girl, looking back' },
+    ]);
+    expect(added2.length).toBe(1);
+    const listAfter = await readIllusList(saveDir, 3);
+    expect(listAfter.map((x) => x.seed)).toEqual([1001, 2001, 2002, 2003]);
+
+    // 标段 + 防重清单
+    const numbered = formatParagraphsForIllus('`雨夜`\n\n第一段。\n\n第二段。');
+    expect(numbered).toContain('[第1段] 第一段。');
+    expect(numbered).toContain('[第2段] 第二段。');
+    const summary = formatExistingIllusSummary(listAfter);
+    expect(summary).toContain('共 4 张，严禁重复');
+    expect(summary).toContain('第二段抬头望来');
+    expect(summary).toContain('1girl, looking back');
+
+    // 单张删除按 seed 精确定位
+    const del = await deleteIllusBlock(saveDir, 3, 0, 2001);
+    expect(del.deleted).toBe(true);
+    expect(del.blocks.map((x) => x.seed)).toEqual([1001, 2002, 2003]);
   });
 });

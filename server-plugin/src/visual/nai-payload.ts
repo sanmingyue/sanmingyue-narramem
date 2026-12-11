@@ -135,10 +135,34 @@ function unquote(s: string): string {
   return (m ? m[1] ?? m[2] ?? '' : t).trim();
 }
 
+export function extractIllusPlanNote(rawBody: string): string {
+  const comments = String(rawBody || '').match(/<!--[\s\S]*?-->/g) || [];
+  if (comments.length === 0) return '';
+  const picked: Record<string, string> = {};
+  for (const c of comments) {
+    for (const rawLn of c.split(/\r?\n/)) {
+      const t = rawLn.trim();
+      if (!t || t.startsWith('<!--') || t.startsWith('-->')) continue;
+      const i1 = t.indexOf(':');
+      const i2 = t.indexOf('：');
+      const sep = i1 >= 0 && i2 >= 0 ? Math.min(i1, i2) : Math.max(i1, i2);
+      if (sep <= 0) continue;
+      const k = t.slice(0, sep).trim().toLowerCase();
+      const v = unquote(t.slice(sep + 1));
+      if (v && ['moment', 'cast', 'layout', '画面', '场景'].includes(k) && !picked[k]) {
+        picked[k] = v;
+      }
+    }
+  }
+  const parts = ['moment', '画面', '场景', 'cast', 'layout'].map((k) => picked[k]).filter(Boolean);
+  return parts.join('｜').slice(0, 180);
+}
+
 /**
  * 1:1 移植 `parse_illus`：容错解析模型交出的【插画】块（剥除 `<!--plan ...-->` 构图便签）。
  */
 export function parseIllusBlock(rawBody: string, defaultSeed?: number): IllusBlock | null {
+  const planNote = extractIllusPlanNote(rawBody);
   const cleaned = String(rawBody || '').replace(/<!--[\s\S]*?-->/g, '').trim();
   if (!cleaned) return null;
 
@@ -194,7 +218,7 @@ export function parseIllusBlock(rawBody: string, defaultSeed?: number): IllusBlo
     characters: validChars.length > 0 ? validChars : undefined,
     段: para,
     seed,
-    caption: String(out['说明'] || out.caption || '').trim() || undefined,
+    caption: String(out['说明'] || out.caption || planNote || '').trim() || undefined,
     mode: String(out.mode || '').trim() || undefined,
   };
 }

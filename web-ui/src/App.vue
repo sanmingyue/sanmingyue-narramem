@@ -455,11 +455,8 @@ async function importFromStLibrary(card: StLibraryCardItem) {
       showNewGameModal.value = true;
       nav.value = 'play';
     } else {
-      showToast(`已拆包酒馆原卡「${res.worldName}」，已送入伪 IDE 写卡工坊`, 'success');
-      openStudioPage(
-        res.worldName,
-        '请先阅读《写卡必读》和《拆老卡》，帮我把这张来自酒馆卡库的传统角色卡完整转化为叙忆原生卡，保留原有设定与状态栏，并跑体检修到 0 错。',
-      );
+      showToast(`已拆包酒馆原卡「${res.worldName}」，请按 5 步可视化向导分步移植`, 'success');
+      openStudioPage(res.worldName, '');
     }
   } catch (err: any) {
     showToast(`导入失败：${err?.message || String(err)}`, 'warning');
@@ -969,56 +966,109 @@ async function favoriteSentence(turnNum: number, sentence: string) {
   }
 }
 
-async function drawTurnIllus(turnNum: number, reroll = false) {
+async function renderTurnIllusBlocks(
+  turnNum: number,
+  blocks: Array<{ seed: number; caption?: string }>,
+  rerollIdx = -1,
+) {
+  if (!currentSaveId.value) return;
+  const sid = encodeURIComponent(currentSaveId.value);
+  const existingBySeed = new Map<number, { url: string; seed: number; caption?: string }>();
+  for (const item of turnIllusUrls.value[`T${turnNum}`] || []) {
+    if (item.seed && item.url) existingBySeed.set(item.seed, item);
+  }
+  const urls: Array<{ url: string; seed: number; caption?: string }> = [];
+  const reusedUrls = new Set<string>();
+  for (let i = 0; i < blocks.length; i++) {
+    const blk = blocks[i]!;
+    const shouldReroll = rerollIdx === i;
+    if (!shouldReroll && existingBySeed.has(blk.seed)) {
+      const kept = existingBySeed.get(blk.seed)!;
+      reusedUrls.add(kept.url);
+      urls.push({ url: kept.url, seed: blk.seed, caption: blk.caption ?? kept.caption });
+      continue;
+    }
+    const cacheKey = makeIllusCacheKey(currentSaveId.value, turnNum, i, blk.seed);
+    let blob = !shouldReroll ? await getCachedIllusBlob(cacheKey) : null;
+    let usedSeed = blk.seed;
+
+    if (!blob) {
+      const csrfRes = await fetch('/csrf-token', { credentials: 'same-origin' });
+      const csrfJson = (await csrfRes.json().catch(() => ({}))) as { token?: string };
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (csrfJson.token && csrfJson.token !== 'disabled') headers['X-CSRF-TOKEN'] = csrfJson.token;
+      const resp = await fetch(`/api/plugins/narramem/saves/${sid}/illus/${turnNum}/draw`, {
+        method: 'POST',
+        headers,
+        credentials: 'same-origin',
+        body: JSON.stringify({ idx: i, origSeed: blk.seed, reroll: shouldReroll }),
+      });
+      if (!resp.ok) {
+        const msg = await resp.text();
+        throw new Error(msg || `生图失败 HTTP ${resp.status}`);
+      }
+      usedSeed = Number(resp.headers.get('X-Seed') || blk.seed);
+      blob = await resp.blob();
+      await putCachedIllusBlob(makeIllusCacheKey(currentSaveId.value, turnNum, i, usedSeed), blob, usedSeed);
+    }
+    urls.push({ url: URL.createObjectURL(blob), seed: usedSeed, caption: blk.caption });
+  }
+  for (const item of turnIllusUrls.value[`T${turnNum}`] || []) {
+    if (item.url && item.url.startsWith('blob:') && !reusedUrls.has(item.url)) {
+      URL.revokeObjectURL(item.url);
+    }
+  }
+  turnIllusUrls.value[`T${turnNum}`] = urls;
+}
+
+async function drawTurnIllus(turnNum: number, rerollIdx = -1, appendMore = false) {
   if (!currentSaveId.value || drawingTurn.value !== null) return;
   drawingTurn.value = turnNum;
   try {
     const sid = encodeURIComponent(currentSaveId.value);
-    let meta = await apiRequest<{ blocks: Array<{ seed: number; caption?: string }> }>(`/saves/${sid}/illus/${turnNum}`);
-    if (!meta.blocks || meta.blocks.length === 0) {
-      showToast('正在构思本楼插画画面…', 'info');
-      meta = await apiRequest<{ blocks: Array<{ seed: number; caption?: string }> }>(`/saves/${sid}/illus/${turnNum}/generate-more`, {
+    const alreadyDisplayed = (turnIllusUrls.value[`T${turnNum}`] || []).length > 0;
+    let meta: { added?: number; blocks: Array<{ seed: number; caption?: string }> };
+    if (rerollIdx >= 0) {
+      meta = await apiRequest(`/saves/${sid}/illus/${turnNum}`);
+    } else if (appendMore || alreadyDisplayed) {
+      showToast('正在构思本楼新画面（自动避开已画内容）…', 'info');
+      meta = await apiRequest(`/saves/${sid}/illus/${turnNum}/generate-more`, {
         method: 'POST',
         body: { count: 1 },
       });
-    }
-    const urls: Array<{ url: string; seed: number; caption?: string }> = [];
-    for (let i = 0; i < (meta.blocks || []).length; i++) {
-      const blk = meta.blocks[i]!;
-      const cacheKey = makeIllusCacheKey(currentSaveId.value, turnNum, i, blk.seed);
-      let blob = !reroll ? await getCachedIllusBlob(cacheKey) : null;
-      let usedSeed = blk.seed;
-
-      if (!blob) {
-        const csrfRes = await fetch('/csrf-token', { credentials: 'same-origin' });
-        const csrfJson = (await csrfRes.json().catch(() => ({}))) as { token?: string };
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (csrfJson.token && csrfJson.token !== 'disabled') headers['X-CSRF-TOKEN'] = csrfJson.token;
-        const resp = await fetch(`/api/plugins/narramem/saves/${sid}/illus/${turnNum}/draw`, {
-          method: 'POST',
-          headers,
-          credentials: 'same-origin',
-          body: JSON.stringify({ idx: i, reroll }),
-        });
-        if (!resp.ok) {
-          const msg = await resp.text();
-          throw new Error(msg || `生图失败 HTTP ${resp.status}`);
-        }
-        usedSeed = Number(resp.headers.get('X-Seed') || blk.seed);
-        blob = await resp.blob();
-        await putCachedIllusBlob(makeIllusCacheKey(currentSaveId.value, turnNum, i, usedSeed), blob, usedSeed);
+      if (meta.added && meta.blocks.length > meta.added) {
+        showToast(`新增 ${meta.added} 张（共 ${meta.blocks.length} 张），开始绘制`, 'info');
       }
-      urls.push({ url: URL.createObjectURL(blob), seed: usedSeed, caption: blk.caption });
+    } else {
+      meta = await apiRequest(`/saves/${sid}/illus/${turnNum}`);
+      if (!meta.blocks || meta.blocks.length === 0) {
+        showToast('正在构思本楼插画画面…', 'info');
+        meta = await apiRequest(`/saves/${sid}/illus/${turnNum}/generate-more`, {
+          method: 'POST',
+          body: { count: 1 },
+        });
+      }
     }
-    const oldList = turnIllusUrls.value[`T${turnNum}`] || [];
-    for (const item of oldList) {
-      if (item.url && item.url.startsWith('blob:')) URL.revokeObjectURL(item.url);
-    }
-    turnIllusUrls.value[`T${turnNum}`] = urls;
+    await renderTurnIllusBlocks(turnNum, meta.blocks || [], rerollIdx);
   } catch (err: any) {
     showToast(`插画失败：${err?.message || String(err)}`, 'warning');
   } finally {
     drawingTurn.value = null;
+  }
+}
+
+async function deleteTurnIllus(turnNum: number, idx: number, seed: number) {
+  if (!currentSaveId.value || drawingTurn.value !== null) return;
+  try {
+    const sid = encodeURIComponent(currentSaveId.value);
+    const res = await apiRequest<{ blocks: Array<{ seed: number; caption?: string }> }>(
+      `/saves/${sid}/illus/${turnNum}/delete`,
+      { method: 'POST', body: { idx, seed } },
+    );
+    await renderTurnIllusBlocks(turnNum, res.blocks || [], -1);
+    showToast('已删除该张插画', 'info');
+  } catch (err: any) {
+    showToast(`删除插画失败：${err?.message || String(err)}`, 'warning');
   }
 }
 
@@ -1102,7 +1152,7 @@ async function onUploadStPng(ev: Event) {
     importReport.value = {
       worldName: res.worldName,
       readyToPlay: res.readyToPlay,
-      stats: res.stats,
+      stats: res.stats || res.report,
       legacyNotes: res.legacyNotes || [],
     };
     showToast(`已导入角色卡：${res.worldName}`, 'success');
@@ -2065,13 +2115,16 @@ onBeforeUnmount(() => {
                 <div v-if="turnIllusUrls[`T${t.turn}`]?.length" class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                   <figure
                     v-for="(img, ii) in turnIllusUrls[`T${t.turn}`]"
-                    :key="ii"
+                    :key="`${img.seed}-${ii}`"
                     class="nm-surface border rounded-xl overflow-hidden"
                   >
                     <img :src="img.url" :alt="img.caption || '插画'" class="w-full h-auto block" />
-                    <figcaption class="px-3 py-1.5 text-[11px] flex justify-between items-center" style="color: var(--fg-muted)">
+                    <figcaption class="px-3 py-1.5 text-[11px] flex justify-between items-center gap-2" style="color: var(--fg-muted)">
                       <span class="truncate">{{ img.caption || `种子 ${img.seed}` }}</span>
-                      <button class="underline cursor-pointer shrink-0 ml-2" @click="drawTurnIllus(t.turn, true)">重新绘制</button>
+                      <span class="inline-flex items-center gap-2 shrink-0">
+                        <button class="underline cursor-pointer" @click="drawTurnIllus(t.turn, ii, false)">重绘此张</button>
+                        <button class="underline cursor-pointer" style="color: var(--danger)" @click="deleteTurnIllus(t.turn, ii, img.seed)">删除</button>
+                      </span>
                     </figcaption>
                   </figure>
                 </div>
@@ -2102,10 +2155,10 @@ onBeforeUnmount(() => {
                   <button
                     class="inline-flex items-center gap-1 hover:underline cursor-pointer"
                     :disabled="isGenerating || drawingTurn === t.turn"
-                    @click="drawTurnIllus(t.turn, false)"
+                    @click="drawTurnIllus(t.turn, -1, false)"
                   >
                     <NmIcon name="brush" :size="12" />
-                    <span>{{ drawingTurn === t.turn ? '绘制中…' : '生成插画' }}</span>
+                    <span>{{ drawingTurn === t.turn ? '绘制中…' : (turnIllusUrls[`T${t.turn}`]?.length ? '再画一张' : '生成插画') }}</span>
                   </button>
                   <button class="inline-flex items-center gap-1 hover:underline cursor-pointer" :disabled="isGenerating" @click="startEditTurnBody(t)">
                     <NmIcon name="edit" :size="12" />

@@ -191,6 +191,8 @@ export interface RunCodingAgentParams {
   selectedText?: string;
   attachments?: Array<{ name: string; content: string }>;
   confirmBeforeWrite?: boolean;
+  /** 分步任务隔离模式：不带入旧聊天历史，避免老卡大上下文累积炸 Token */
+  freshContext?: boolean;
   targetOverride?: Omit<AgentTarget, 'agentId'>;
   signal?: AbortSignal;
 }
@@ -255,9 +257,16 @@ export async function* runStudioCodingAgentTurn(
       .join('');
   }
 
+  const compactHistory = params.freshContext
+    ? []
+    : history.slice(-10).map((m) => ({
+        role: m.role,
+        content: m.content.length > 2200 ? `${m.content.slice(0, 2200)}\n…（历史消息已截断以防上下文溢出）` : m.content,
+      }));
+
   const messages: ChatMessage[] = [
     { role: 'system', content: CODING_AGENT_SYSTEM_PROMPT },
-    ...history.slice(-16).map((m) => ({ role: m.role, content: m.content })),
+    ...compactHistory,
     {
       role: 'user',
       content: `${snapshot}${attBlock}\n\n作者说：\n${params.userMessage}`,
@@ -307,7 +316,7 @@ export async function* runStudioCodingAgentTurn(
       }
       case 'read_file': {
         const p = String(args.path || '');
-        const res = await toolbox.readFile(p, Number(args.offset || 0), Number(args.limit || 24000));
+        const res = await toolbox.readFile(p, Number(args.offset || 0), Number(args.limit || 12000));
         ok = res.ok;
         fileTarget = res.path || p;
         detail = res.ok ? '已读并加锁' : res.message.slice(0, 120);

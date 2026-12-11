@@ -5,6 +5,7 @@ import { getUserHandle, getUserNarramemRoot, sanitizeSegment, type StRequestLike
 import { readSaveConfig } from '../world/world-service.js';
 import { listLookNames, patchLookManually, readLook } from './designer.js';
 import {
+  deleteIllusBlock,
   generateMoreIllusBlocks,
   readIllusList,
   updateIllusSeed,
@@ -129,14 +130,14 @@ export function registerVisualRoutes(
     }
   });
 
-  // 5. 手点生成 1~3 幕插画提示词
+  // 5. 手点生成 1~3 幕插画提示词（追加写入，不覆盖已有插画）
   router.post('/saves/:saveId/illus/:turn/generate-more', async (req: Request, res: Response) => {
     try {
       const { stReq, userRoot, saveDir } = resolveSave(req);
       const turn = Number.parseInt(String(req.params.turn || '0'), 10);
       const count = Number(req.body?.count || 2);
       const cfg = await readSaveConfig(saveDir);
-      const blocks = await generateMoreIllusBlocks({
+      const result = await generateMoreIllusBlocks({
         saveDir,
         turn,
         userRole: cfg.userRole,
@@ -144,7 +145,21 @@ export function registerVisualRoutes(
         userDirs: stReq.user?.directories,
         userNarramemRoot: userRoot,
       });
-      res.json({ ok: true, turn, blocks });
+      res.json({ ok: true, turn, added: result.added.length, blocks: result.blocks });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  // 5.5 删除单张插画块（支持按 seed 或 idx 定位）
+  router.post('/saves/:saveId/illus/:turn/delete', async (req: Request, res: Response) => {
+    try {
+      const { saveDir } = resolveSave(req);
+      const turn = Number.parseInt(String(req.params.turn || '0'), 10);
+      const idx = Number.parseInt(String(req.body?.idx ?? '-1'), 10);
+      const seed = req.body?.seed !== undefined ? Number(req.body.seed) : undefined;
+      const result = await deleteIllusBlock(saveDir, turn, idx, seed);
+      res.json({ ok: true, turn, deleted: result.deleted, blocks: result.blocks });
     } catch (err: any) {
       res.status(500).json({ ok: false, message: err?.message || String(err) });
     }
@@ -156,25 +171,31 @@ export function registerVisualRoutes(
       const { stReq, userRoot, saveDir, saveKey } = resolveSave(req);
       const turn = Number.parseInt(String(req.params.turn || '0'), 10);
       const idx = Number.parseInt(String(req.body?.idx ?? '0'), 10) || 0;
+      const origSeed = req.body?.origSeed !== undefined ? Number(req.body.origSeed) : undefined;
       const reroll = Boolean(req.body?.reroll);
 
       const list = await readIllusList(saveDir, turn);
-      if (idx < 0 || idx >= list.length) {
+      let targetIdx = idx;
+      if (origSeed !== undefined && Number.isFinite(origSeed) && origSeed > 0) {
+        const hit = list.findIndex((x) => Number(x.seed || 0) === origSeed);
+        if (hit >= 0) targetIdx = hit;
+      }
+      if (targetIdx < 0 || targetIdx >= list.length) {
         res.status(404).json({ ok: false, message: `该轮不存在第 ${idx + 1} 张插画提示词` });
         return;
       }
-      const block = list[idx]!;
+      const block = list[targetIdx]!;
       const conf = await readNaiConfig(userRoot);
       const { token } = await resolveEffectiveNaiToken(conf, stReq.user?.directories, stRoot);
 
       const seedOverride = reroll
-        ? Math.floor(Math.random() * 4_294_967_295)
+        ? Math.floor(Math.random() * 4_294_967_294) + 1
         : req.body?.seed !== undefined
           ? Number(req.body.seed)
           : block.seed;
 
       const out = await backend.generate({
-        cacheKey: `${saveKey}::T${turn}::${idx}`,
+        cacheKey: `${saveKey}::T${turn}::s${seedOverride}`,
         config: conf,
         token,
         block,
@@ -183,7 +204,7 @@ export function registerVisualRoutes(
       });
 
       if (reroll) {
-        await updateIllusSeed(saveDir, turn, idx, out.seed);
+        await updateIllusSeed(saveDir, turn, targetIdx, out.seed, origSeed);
       }
 
       res.setHeader('Content-Type', out.contentType);

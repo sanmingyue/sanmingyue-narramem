@@ -1,9 +1,11 @@
+import zlib from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import {
   buildAlwaysWorldPrefix,
   cutOpening,
   matchWorldHits,
   openingParts,
+  parseStPngCard,
   parseWorldCardDoc,
   splitFront,
   subUser,
@@ -81,5 +83,42 @@ name: 雨夜初遇
     // 切到 阶段=秘境 且 tier=2，三条全命中
     const r2 = matchWorldHits(cards, '去竹屋和温泉', { 阶段: '秘境' }, 2);
     expect(r2.hits.map((h) => h.name)).toEqual(['秘境开启', '后山竹屋', '温泉']);
+  });
+
+  it('parses SillyTavern V3 PNG cards stored in compressed iTXt chunks', () => {
+    const payload = Buffer.from(
+      JSON.stringify({
+        spec: 'chara_card_v3',
+        data: {
+          name: '云栖茶坊',
+          description: '山腰古茶坊',
+          first_mes: '推门进来吧，{{user}}。',
+        },
+      }),
+      'utf8',
+    ).toString('base64');
+    const comp = zlib.deflateSync(Buffer.from(payload, 'utf8'));
+    const itxtData = Buffer.concat([
+      Buffer.from('ccv3', 'latin1'),
+      Buffer.from([0, 1, 0, 0, 0]),
+      comp,
+    ]);
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(itxtData.length, 0);
+    const png = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      lenBuf,
+      Buffer.from('iTXt', 'ascii'),
+      itxtData,
+      Buffer.alloc(4),
+      Buffer.from([0, 0, 0, 0]),
+      Buffer.from('IEND', 'ascii'),
+      Buffer.alloc(4),
+    ]);
+
+    const parsed = parseStPngCard(png);
+    expect(parsed.spec).toBe('v3');
+    expect(parsed.name).toBe('云栖茶坊');
+    expect(parsed.firstMes).toContain('{{user}}');
   });
 });

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { apiRequest, streamNdjson } from '../api/client';
+import LegacyMigrationWizard from './LegacyMigrationWizard.vue';
 import NmIcon from './NmIcon.vue';
 import StudioVisualEditor from './StudioVisualEditor.vue';
 import NmPopconfirm from './ui/NmPopconfirm.vue';
@@ -46,7 +47,8 @@ const emit = defineEmits<{
 
 // 手机端三页切换：文件 / 编辑与预览 / 对话
 const mobileCol = ref<'tree' | 'editor' | 'chat'>('chat');
-const centerView = ref<'editor' | 'audit' | 'guides'>('editor');
+const centerView = ref<'editor' | 'legacy' | 'audit' | 'guides'>('editor');
+const legacyWizardRef = ref<InstanceType<typeof LegacyMigrationWizard> | null>(null);
 
 // 伪 IDE 双模式：真 Coding Agent（默认） / 按次兼容伪 Agent（支持选套玩家酒馆预设壳）
 const studioMode = ref<'agent' | 'pseudo'>('agent');
@@ -131,9 +133,9 @@ const groupedFiles = computed(() => {
 const starterPrompts = computed(() => {
   if (hasPendingLegacy.value) {
     return [
-      '请先阅读《写卡必读》和《拆老卡》，把这张老卡完整转化成叙忆原生卡，保留原有设定与状态栏，并跑体检修到 0 错。',
-      '帮我检查这张老卡里有哪些 MVU 变量和状态栏，先整理一份干净的 变量.md。',
-      '帮我把老卡的开场白改成符合叙忆格式的开场白并补齐 ## 开局 初始状态。',
+      '帮我检查这张老卡里有哪些 MVU 变量和状态栏，只先整理一份干净的 变量.md。',
+      '只帮我把默认开场白改成符合叙忆格式的开场白并补齐 ## 开局 初始状态。',
+      '帮我把当前打开的这份待转化文件改成叙忆原生语法，不要动其他文件。',
       '帮我全面体检当前卡，直接修好所有硬错误。',
     ];
   }
@@ -186,12 +188,18 @@ async function selectWorld(name: string, autoOpenFile = true) {
   auditReport.value = aRes.report;
 
   if (autoOpenFile) {
-    const preferred =
-      files.value.find((x) => x.path === '变量.md') ||
-      files.value.find((x) => !x.isPending && x.path.endsWith('.md')) ||
-      files.value.find((x) => x.path === '_卡片信息.json');
-    if (preferred) {
-      await openFile(preferred.path, false);
+    const hasLegacyRaw = files.value.some((x) => x.path === '_原卡.json');
+    if (hasLegacyRaw) {
+      centerView.value = 'legacy';
+      mobileCol.value = 'editor';
+    } else {
+      const preferred =
+        files.value.find((x) => x.path === '变量.md') ||
+        files.value.find((x) => !x.isPending && x.path.endsWith('.md')) ||
+        files.value.find((x) => x.path === '_卡片信息.json');
+      if (preferred) {
+        await openFile(preferred.path, false);
+      }
     }
   }
   await scrollChat();
@@ -234,11 +242,15 @@ async function onUploadOldPngInStudio(ev: Event) {
     if (res.lossless) {
       emit('toast', `已 100% 无损还原叙忆角色卡「${res.worldName}」，可直接开玩或继续编辑`);
     } else {
-      emit('toast', `已拆包导入「${res.worldName}」，现在直接在右栏说一句大白话即可让 AI 转化为叙忆卡`);
-      chatInput.value = '请先阅读《写卡必读》和《拆老卡》，帮我把这张刚导入的传统酒馆老卡完整转化成叙忆原生卡，保留原有设定与状态栏，并跑体检修到 0 错。';
+      emit('toast', `已拆包导入「${res.worldName}」，已打开「老卡分步移植」可视化向导`);
     }
     await selectWorld(res.worldName);
-    mobileCol.value = 'chat';
+    if (!res.lossless) {
+      centerView.value = 'legacy';
+      mobileCol.value = 'editor';
+    } else {
+      mobileCol.value = 'chat';
+    }
   } catch (err: any) {
     emit('toast', `导入失败：${err?.message || String(err)}`);
   } finally {
@@ -413,7 +425,10 @@ function stopRunning() {
   }
 }
 
-async function sendChat(overrideText?: string) {
+async function sendChat(
+  overrideText?: string,
+  stepOpts?: { freshContext?: boolean; attachments?: Array<{ name: string; content: string }> },
+) {
   const msg = (overrideText ?? chatInput.value).trim();
   if (!msg || isRunning.value) return;
 
@@ -429,6 +444,11 @@ async function sendChat(overrideText?: string) {
   const endpoint = selectedWorld.value
     ? `/studio/worlds/${encodeURIComponent(selectedWorld.value)}/chat`
     : '/studio/chat';
+  const sendAttachments = stepOpts?.attachments && stepOpts.attachments.length > 0
+    ? stepOpts.attachments
+    : attachments.value.length > 0
+      ? attachments.value
+      : undefined;
 
   try {
     for await (const ev of streamNdjson(
@@ -437,10 +457,11 @@ async function sendChat(overrideText?: string) {
         message: msg,
         mode: studioMode.value,
         confirmBeforeWrite: confirmBeforeWrite.value,
+        freshContext: Boolean(stepOpts?.freshContext),
         presetShellName: studioMode.value === 'pseudo' ? presetShellName.value : undefined,
-        watchingFile: activeFilePath.value || undefined,
-        selectedText: selectedSnippet.value || undefined,
-        attachments: attachments.value.length > 0 ? attachments.value : undefined,
+        watchingFile: stepOpts?.freshContext ? undefined : activeFilePath.value || undefined,
+        selectedText: stepOpts?.freshContext ? undefined : selectedSnippet.value || undefined,
+        attachments: sendAttachments,
       },
       abortCtrl.signal,
     )) {
@@ -491,7 +512,8 @@ async function sendChat(overrideText?: string) {
         emit('refresh-worlds');
         if (selectedWorld.value) {
           await refreshFileTreeAndAudit();
-          if (ev.changedFiles?.length && !confirmBeforeWrite.value) {
+          await legacyWizardRef.value?.reload?.();
+          if (ev.changedFiles?.length && !confirmBeforeWrite.value && centerView.value !== 'legacy') {
             await openFile(ev.changedFiles[ev.changedFiles.length - 1], false);
           }
         }
@@ -850,7 +872,17 @@ onMounted(async () => {
         </div>
 
         <!-- 中栏视图切换 -->
-        <div class="px-3 py-1.5 border-b nm-surface flex items-center gap-1.5 shrink-0">
+        <div class="px-3 py-1.5 border-b nm-surface flex items-center gap-1.5 shrink-0 flex-wrap">
+          <button
+            v-if="hasPendingLegacy"
+            data-testid="tab-studio-legacy"
+            class="px-2.5 py-1 rounded-md cursor-pointer inline-flex items-center gap-1"
+            :style="centerView === 'legacy' ? 'background: var(--accent-soft); color: var(--accent); font-weight: 600' : 'color: var(--fg-muted)'"
+            @click="centerView = 'legacy'"
+          >
+            <NmIcon name="layers" :size="12" />
+            <span>老卡分步移植</span>
+          </button>
           <button
             class="px-2.5 py-1 rounded-md cursor-pointer"
             :style="centerView === 'editor' ? 'background: var(--accent-soft); color: var(--accent); font-weight: 600' : 'color: var(--fg-muted)'"
@@ -881,9 +913,24 @@ onMounted(async () => {
           </button>
         </div>
 
+        <!-- 视图 0：ST 老卡可视化分步移植向导（0 Token 直转 + 小批独立上下文送 AI） -->
+        <LegacyMigrationWizard
+          v-if="centerView === 'legacy' && selectedWorld"
+          ref="legacyWizardRef"
+          :world-name="selectedWorld"
+          :is-ai-running="isRunning"
+          @run-ai-step="(payload) => { mobileCol = 'chat'; sendChat(payload.prompt, { freshContext: payload.freshContext, attachments: payload.attachments }); }"
+          @open-file="(p) => openFile(p, true)"
+          @refresh-files="refreshFileTreeAndAudit(); emit('refresh-worlds')"
+          @run-audit="runAudit"
+          @sync-st="syncToStLibrary"
+          @play-world="(w) => emit('play-world', w)"
+          @toast="(m) => emit('toast', m)"
+        />
+
         <!-- 视图 A：可视化表单 / 源码 / 红绿 Diff / 历史版本 -->
         <StudioVisualEditor
-          v-if="centerView === 'editor' && selectedWorld && activeFilePath"
+          v-else-if="centerView === 'editor' && selectedWorld && activeFilePath"
           :world-name="selectedWorld"
           :file-path="activeFilePath"
           :content="activeFileContent"

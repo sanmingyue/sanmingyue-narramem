@@ -14,6 +14,14 @@ import {
 } from './card-writer-store.js';
 import { runStudioCodingAgentTurn } from './coding-agent.js';
 import { BUILTIN_GUIDES } from './guides.js';
+import {
+  applyLegacyBasics,
+  applyLegacyLorebook,
+  applyLegacyRegexToCard,
+  cleanupLegacyPending,
+  inspectLegacyCard,
+  saveLegacyStageState,
+} from './legacy-inspector.js';
 import { importFromStLibraryFile, syncWorldToStLibrary } from './st-library-sync.js';
 import { exportWorldToStPng } from './st-png-exporter.js';
 import {
@@ -333,6 +341,7 @@ export function registerStudioRoutes(router: Router, opts: { dataRoot?: string }
 
     const mode = req.body?.mode === 'pseudo' ? 'pseudo' : 'agent';
     const confirmBeforeWrite = Boolean(req.body?.confirmBeforeWrite);
+    const freshContext = Boolean(req.body?.freshContext);
     const presetShellName = req.body?.presetShellName ? String(req.body.presetShellName) : undefined;
     const watchingFile = req.body?.watchingFile ? String(req.body.watchingFile) : undefined;
     const selectedText = req.body?.selectedText ? String(req.body.selectedText) : undefined;
@@ -358,6 +367,7 @@ export function registerStudioRoutes(router: Router, opts: { dataRoot?: string }
               selectedText,
               attachments,
               confirmBeforeWrite,
+              freshContext,
               signal: ac.signal,
             })
           : runStudioChatTurn({
@@ -369,6 +379,7 @@ export function registerStudioRoutes(router: Router, opts: { dataRoot?: string }
               selectedText,
               attachments,
               confirmBeforeWrite,
+              freshContext,
               presetShellName,
               signal: ac.signal,
             });
@@ -392,6 +403,102 @@ export function registerStudioRoutes(router: Router, opts: { dataRoot?: string }
   router.get('/studio/worlds/:world/chat', handleGetChat);
   router.delete('/studio/worlds/:world/chat', handleDeleteChat);
   router.post('/studio/worlds/:world/chat', handlePostChat);
+
+  // 5b. ST 老卡可视化分步移植接口（0-Token 拆解分析、勾选直转世界书/正则、保存进度与收尾清理）
+  router.get('/studio/worlds/:world/legacy-plan', async (req: Request, res: Response) => {
+    try {
+      const { worldName, worldDir } = resolveWorld(req);
+      if (!worldDir) {
+        res.json({ ok: true, plan: null });
+        return;
+      }
+      const plan = await inspectLegacyCard(worldDir, worldName);
+      res.json({ ok: true, plan });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  router.post('/studio/worlds/:world/legacy/apply-basics', async (req: Request, res: Response) => {
+    try {
+      const { stReq, worldName, worldDir } = resolveWorld(req);
+      const out = await applyLegacyBasics(worldDir, worldName, {
+        writeScenario: req.body?.writeScenario !== false,
+        writeCharacter: req.body?.writeCharacter !== false,
+        openingIndices: Array.isArray(req.body?.openingIndices) ? req.body.openingIndices.map(Number) : undefined,
+      });
+      await syncWorldToStLibrary(worldDir, worldName, stReq.user?.directories).catch(() => {});
+      const plan = await inspectLegacyCard(worldDir, worldName);
+      res.json({ ok: true, ...out, plan });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  router.post('/studio/worlds/:world/legacy/apply-lorebook', async (req: Request, res: Response) => {
+    try {
+      const { stReq, worldName, worldDir } = resolveWorld(req);
+      const indices = Array.isArray(req.body?.indices) ? req.body.indices.map(Number) : [];
+      if (indices.length === 0) {
+        res.status(400).json({ ok: false, message: '请先勾选至少一条世界书条目' });
+        return;
+      }
+      const mode = ['auto', 'world', 'lore', 'character'].includes(String(req.body?.mode))
+        ? (String(req.body.mode) as 'auto' | 'world' | 'lore' | 'character')
+        : 'auto';
+      const out = await applyLegacyLorebook(worldDir, { indices, mode });
+      await syncWorldToStLibrary(worldDir, worldName, stReq.user?.directories).catch(() => {});
+      const plan = await inspectLegacyCard(worldDir, worldName);
+      res.json({ ok: true, ...out, plan });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  router.post('/studio/worlds/:world/legacy/apply-regex', async (req: Request, res: Response) => {
+    try {
+      const { stReq, worldName, worldDir } = resolveWorld(req);
+      const regexIndices = Array.isArray(req.body?.regexIndices) ? req.body.regexIndices.map(Number) : [];
+      if (regexIndices.length === 0) {
+        res.status(400).json({ ok: false, message: '请先勾选至少一条卡内正则' });
+        return;
+      }
+      const out = await applyLegacyRegexToCard(worldDir, regexIndices);
+      await syncWorldToStLibrary(worldDir, worldName, stReq.user?.directories).catch(() => {});
+      const plan = await inspectLegacyCard(worldDir, worldName);
+      res.json({ ok: true, ...out, plan });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  router.post('/studio/worlds/:world/legacy/stage-state', async (req: Request, res: Response) => {
+    try {
+      const { worldName, worldDir } = resolveWorld(req);
+      const progress = await saveLegacyStageState(worldDir, {
+        skippedStages: req.body?.skippedStages,
+        completedStages: req.body?.completedStages,
+      });
+      const plan = await inspectLegacyCard(worldDir, worldName);
+      res.json({ ok: true, progress, plan });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
+  router.post('/studio/worlds/:world/legacy/cleanup', async (req: Request, res: Response) => {
+    try {
+      const { stReq, worldName, worldDir } = resolveWorld(req);
+      const out = await cleanupLegacyPending(worldDir, {
+        removeRawJson: Boolean(req.body?.removeRawJson),
+      });
+      await syncWorldToStLibrary(worldDir, worldName, stReq.user?.directories).catch(() => {});
+      const plan = await inspectLegacyCard(worldDir, worldName);
+      res.json({ ok: true, ...out, plan });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
 
   // 6. 按轮撤回写卡改动
   router.post('/studio/worlds/:world/undo', async (req: Request, res: Response) => {

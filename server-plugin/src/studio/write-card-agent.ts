@@ -273,6 +273,8 @@ export interface RunStudioChatParams {
   confirmBeforeWrite?: boolean;
   /** 按次模式可选套用的玩家酒馆预设壳（留空则用标准写卡壳） */
   presetShellName?: string;
+  /** 分步任务隔离模式：不带入旧聊天历史，防止老卡转化反复累加炸 Token */
+  freshContext?: boolean;
   targetOverride?: Omit<AgentTarget, 'agentId'>;
   signal?: AbortSignal;
 }
@@ -306,9 +308,16 @@ export async function* runStudioChatTurn(params: RunStudioChatParams): AsyncGene
     }
   }
 
+  const compactHistory = params.freshContext
+    ? []
+    : history.slice(-10).map((m) => ({
+        role: m.role,
+        content: m.content.length > 2200 ? `${m.content.slice(0, 2200)}\n…（历史消息已截断以防上下文溢出）` : m.content,
+      }));
+
   const messages: ChatMessage[] = [
     { role: 'system', content: systemPrompt },
-    ...history.slice(-16).map((m) => ({ role: m.role, content: m.content })),
+    ...compactHistory,
     {
       role: 'user',
       content: `${snapshot}${attBlock}\n\n作者说：\n${params.userMessage}`,

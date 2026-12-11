@@ -9,6 +9,13 @@ import { auditWorldCard, checkCardFile } from './card-auditor.js';
 import { CardWriteSession, recordStudioUndoTurn, undoStudioChanges } from './card-writer-store.js';
 import { runStudioCodingAgentTurn } from './coding-agent.js';
 import {
+  applyLegacyBasics,
+  applyLegacyLorebook,
+  applyLegacyRegexToCard,
+  cleanupLegacyPending,
+  inspectLegacyCard,
+} from './legacy-inspector.js';
+import {
   importFromStLibraryFile,
   importPngBufferSmart,
   listStLibraryCards,
@@ -408,5 +415,85 @@ type: 开场白
     } finally {
       server.close();
     }
+  });
+
+  it('legacy-inspector: visually breaks down ST card into 5 stages and supports 0-token direct lorebook & regex migration', async () => {
+    const root = await makeTempRoot();
+    const worldDir = path.join(root, 'worlds', '老卡测试');
+    await fs.mkdir(path.join(worldDir, '_待转化'), { recursive: true });
+    await fs.writeFile(
+      path.join(worldDir, '_待转化', '世界书_002_好感变量.md'),
+      '---\n原常驻: true\n---\n[initvar] stat_data.好感 = 10',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(worldDir, '_原卡.json'),
+      JSON.stringify({
+        spec: 'chara_card_v2',
+        data: {
+          name: '清风客栈',
+          description: '掌柜阿青守着古道客栈。',
+          personality: '沉稳',
+          scenario: '大雪封山之夜。',
+          first_mes: '客官请进，{{user}}。',
+          alternate_greetings: ['次日清晨，雪霁天晴。'],
+          character_book: {
+            entries: [
+              { comment: '客栈格局', keys: ['客栈', '后院'], constant: false, enabled: true, content: '前堂三间，后院一井。' },
+              { comment: '好感变量', keys: [], constant: true, enabled: true, content: '[initvar]\n<UpdateVariable>_.set("好感", 10)</UpdateVariable>' },
+              { comment: '废案条目', keys: ['废案'], constant: false, enabled: false, content: '已禁用草稿。' },
+            ],
+          },
+          extensions: {
+            regex_scripts: [
+              {
+                scriptName: '古风状态美化',
+                findRegex: '/<status>([\\s\\S]*?)<\\/status>/g',
+                replaceString: '<div class="card-status">$1</div>',
+                placement: [2],
+                disabled: false,
+              },
+            ],
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const plan0 = await inspectLegacyCard(worldDir, '老卡测试');
+    expect(plan0).not.toBeNull();
+    expect(plan0!.basics.openings.length).toBe(2);
+    expect(plan0!.lorebook.total).toBe(3);
+    expect(plan0!.lorebook.cleanCount).toBe(1);
+    expect(plan0!.lorebook.legacyCount).toBe(1);
+    expect(plan0!.lorebook.disabledCount).toBe(1);
+    expect(plan0!.variables.sourceCount).toBe(1);
+    expect(plan0!.frontend.items.length).toBe(1);
+    expect(plan0!.frontend.items[0]!.kind).toBe('regex_html');
+
+    // 第 1 步：0 Token 直转基础与开场
+    const bRes = await applyLegacyBasics(worldDir, '老卡测试', { openingIndices: [0, 1] });
+    expect(bRes.written).toContain('世界.md');
+    expect(bRes.written).toContain('开场白_01_默认.md');
+    expect(bRes.written).toContain('开场白_02_备选.md');
+
+    // 第 2 步：0 Token 直转勾选的世界书条目 #0
+    const lRes = await applyLegacyLorebook(worldDir, { indices: [0], mode: 'auto' });
+    expect(lRes.written).toEqual(['001_客栈格局.md']);
+    expect(await fs.readFile(path.join(worldDir, '001_客栈格局.md'), 'utf8')).toContain('type: 条目');
+
+    // 第 4 步：0 Token 直接将原卡正则迁入 正则.json
+    const rRes = await applyLegacyRegexToCard(worldDir, [0]);
+    expect(rRes.imported).toBe(1);
+    expect(rRes.totalCardRegex).toBe(1);
+    const savedRx = JSON.parse(await fs.readFile(path.join(worldDir, '正则.json'), 'utf8'));
+    expect(savedRx[0].scriptName).toBe('古风状态美化');
+
+    // 第 5 步：清理 _待转化/ 临时文件（默认保留 _原卡.json）
+    const cRes = await cleanupLegacyPending(worldDir, { removeRawJson: false });
+    expect(cRes.removed).toContain('_待转化/');
+    const planAfter = await inspectLegacyCard(worldDir, '老卡测试');
+    expect(planAfter!.finalize.pendingFiles.length).toBe(0);
+    expect(planAfter!.frontend.cardRegexCount).toBe(1);
   });
 });

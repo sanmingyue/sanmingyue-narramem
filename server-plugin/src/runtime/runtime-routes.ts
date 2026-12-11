@@ -988,7 +988,7 @@ export function registerRuntimeRoutes(
     try {
       const stReq = req as unknown as StRequestLike;
       const root = getUserNarramemRoot(stReq, opts.dataRoot);
-      const b64 = String(req.body?.pngBase64 || '').replace(/^data:image\/png;base64,/, '');
+      const b64 = String(req.body?.pngBase64 || '').replace(/^data:image\/[^;]+;base64,/i, '').trim();
       if (!b64) {
         res.status(400).json({ ok: false, message: '请提供 PNG 图片的 base64 数据' });
         return;
