@@ -292,30 +292,38 @@ async function openFile(relPath: string, switchMobile = true) {
 
 async function saveActiveFile() {
   if (!selectedWorld.value || !activeFilePath.value) return;
-  const res = await apiRequest<{ issues: any[]; stSynced?: boolean }>(
-    `/studio/worlds/${encodeURIComponent(selectedWorld.value)}/file`,
-    {
-      method: 'PUT',
-      body: { path: activeFilePath.value, content: activeFileContent.value },
-    },
-  );
-  const errs = (res.issues || []).filter((x: any) => x.level === 'error').length;
-  emit('toast', errs > 0 ? `已保存 ${activeFilePath.value}（发现 ${errs} 处硬错误）` : `已保存 ${activeFilePath.value}${res.stSynced ? ' · 已同步酒馆卡库' : ''}`);
-  emit('refresh-worlds');
-  await refreshFileTreeAndAudit();
+  try {
+    const res = await apiRequest<{ issues: any[]; stSynced?: boolean }>(
+      `/studio/worlds/${encodeURIComponent(selectedWorld.value)}/file`,
+      {
+        method: 'PUT',
+        body: { path: activeFilePath.value, content: activeFileContent.value },
+      },
+    );
+    const errs = (res.issues || []).filter((x: any) => x.level === 'error').length;
+    emit('toast', errs > 0 ? `已保存 ${activeFilePath.value}（发现 ${errs} 处硬错误）` : `已保存 ${activeFilePath.value}${res.stSynced ? ' · 已同步酒馆卡库' : ''}`);
+    emit('refresh-worlds');
+    await refreshFileTreeAndAudit();
+  } catch (err: any) {
+    emit('toast', `保存文件失败：${err?.message || String(err)}`);
+  }
 }
 
 async function deleteActiveFile() {
   if (!selectedWorld.value || !activeFilePath.value) return;
   const target = activeFilePath.value;
-  await apiRequest(`/studio/worlds/${encodeURIComponent(selectedWorld.value)}/file?path=${encodeURIComponent(target)}`, {
-    method: 'DELETE',
-  });
-  activeFilePath.value = '';
-  activeFileContent.value = '';
-  emit('toast', `已删除 ${target}（已留历史备份）`);
-  emit('refresh-worlds');
-  await refreshFileTreeAndAudit();
+  try {
+    await apiRequest(`/studio/worlds/${encodeURIComponent(selectedWorld.value)}/file?path=${encodeURIComponent(target)}`, {
+      method: 'DELETE',
+    });
+    activeFilePath.value = '';
+    activeFileContent.value = '';
+    emit('toast', `已删除 ${target}（已留历史备份）`);
+    emit('refresh-worlds');
+    await refreshFileTreeAndAudit();
+  } catch (err: any) {
+    emit('toast', `删除文件失败：${err?.message || String(err)}`);
+  }
 }
 
 async function refreshFileTreeAndAudit() {
@@ -331,11 +339,15 @@ async function refreshFileTreeAndAudit() {
 
 async function runAudit() {
   if (!selectedWorld.value) return;
-  const res = await apiRequest<{ report: any }>(`/studio/worlds/${encodeURIComponent(selectedWorld.value)}/audit`);
-  auditReport.value = res.report;
-  centerView.value = 'audit';
-  mobileCol.value = 'editor';
-  emit('toast', `全卡体检完成：硬错误 ${res.report.errorCount} 处 · 提醒 ${res.report.warningCount} 条`);
+  try {
+    const res = await apiRequest<{ report: any }>(`/studio/worlds/${encodeURIComponent(selectedWorld.value)}/audit`);
+    auditReport.value = res.report;
+    centerView.value = 'audit';
+    mobileCol.value = 'editor';
+    emit('toast', `全卡体检完成：硬错误 ${res.report.errorCount} 处 · 提醒 ${res.report.warningCount} 条`);
+  } catch (err: any) {
+    emit('toast', `全卡体检失败：${err?.message || String(err)}`);
+  }
 }
 
 async function syncToStLibrary() {
@@ -510,23 +522,31 @@ async function startFreshChat() {
   const endpoint = selectedWorld.value
     ? `/studio/worlds/${encodeURIComponent(selectedWorld.value)}/chat`
     : '/studio/chat';
-  await apiRequest(endpoint, { method: 'DELETE' });
-  history.value = [];
-  emit('toast', '已开启新对话（旧记录已归档保留）');
+  try {
+    await apiRequest(endpoint, { method: 'DELETE' });
+    history.value = [];
+    emit('toast', '已开启新对话（旧记录已归档保留）');
+  } catch (err: any) {
+    emit('toast', `开启新对话失败：${err?.message || String(err)}`);
+  }
 }
 
 async function undoLastTurn() {
   if (!selectedWorld.value) return;
-  const res = await apiRequest<{ undoneTurns: number; restoredFiles: string[] }>(
-    `/studio/worlds/${encodeURIComponent(selectedWorld.value)}/undo`,
-    { method: 'POST', body: {} },
-  );
-  if (res.undoneTurns === 0) {
-    emit('toast', '当前没有可撤回的修改轮次');
-  } else {
-    emit('toast', `已撤回上轮修改，恢复 ${res.restoredFiles.length} 份文件`);
-    emit('refresh-worlds');
-    await selectWorld(selectedWorld.value);
+  try {
+    const res = await apiRequest<{ undoneTurns: number; restoredFiles: string[] }>(
+      `/studio/worlds/${encodeURIComponent(selectedWorld.value)}/undo`,
+      { method: 'POST', body: {} },
+    );
+    if (res.undoneTurns === 0) {
+      emit('toast', '当前没有可撤回的修改轮次');
+    } else {
+      emit('toast', `已撤回上轮修改，恢复 ${res.restoredFiles.length} 份文件`);
+      emit('refresh-worlds');
+      await selectWorld(selectedWorld.value);
+    }
+  } catch (err: any) {
+    emit('toast', `撤回失败：${err?.message || String(err)}`);
   }
 }
 

@@ -96,12 +96,16 @@ const filteredEntries = computed(() => {
   });
 });
 
+let presetLoadSeq = 0;
+
 async function loadPresetDetail(name: string) {
   if (!name) return;
+  const seq = ++presetLoadSeq;
   loading.value = true;
   expandedId.value = '';
   try {
     const res = await apiRequest<any>(`/st-presets/${encodeURIComponent(name)}/detail`);
+    if (seq !== presetLoadSeq) return;
     isBuiltin.value = Boolean(res.isBuiltin);
     entries.value = res.entries || [];
     defaultSampling.value = res.defaultSampling || {};
@@ -179,12 +183,16 @@ async function saveSampling() {
 
 async function resetOverrides() {
   if (!props.selectedPreset) return;
-  await apiRequest(`/st-presets/${encodeURIComponent(props.selectedPreset)}/overrides`, {
-    method: 'DELETE',
-  });
-  await loadPresetDetail(props.selectedPreset);
-  emit('refresh-presets');
-  emit('toast', { text: '已恢复原预设的默认开关与采样参数', tone: 'info' });
+  try {
+    await apiRequest(`/st-presets/${encodeURIComponent(props.selectedPreset)}/overrides`, {
+      method: 'DELETE',
+    });
+    await loadPresetDetail(props.selectedPreset);
+    emit('refresh-presets');
+    emit('toast', { text: '已恢复原预设的默认开关与采样参数', tone: 'info' });
+  } catch (err: any) {
+    emit('toast', { text: `恢复默认失败：${err?.message || String(err)}`, tone: 'warning' });
+  }
 }
 
 watch(

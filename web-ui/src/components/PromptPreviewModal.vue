@@ -75,6 +75,17 @@ watch(
       <div v-if="loading" class="text-center py-8" style="color: var(--fg-muted)">正在组装预览…</div>
       <div v-else-if="errorMsg" class="p-3 rounded-xl bg-red-950/60 text-red-200">{{ errorMsg }}</div>
       <template v-else-if="report">
+        <div class="flex justify-end">
+          <button
+            class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border cursor-pointer text-[11px]"
+            style="border-color: var(--border); color: var(--fg-muted)"
+            :disabled="loading"
+            @click="runPreview"
+          >
+            <NmIcon name="refresh" :size="11" />
+            <span>重新预览</span>
+          </button>
+        </div>
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
           <div class="nm-soft border rounded-xl p-2.5">
             <div style="color: var(--fg-muted)">当前预设</div>

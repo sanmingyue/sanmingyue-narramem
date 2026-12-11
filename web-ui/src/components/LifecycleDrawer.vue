@@ -72,27 +72,27 @@ const filteredWbEntries = computed(() => {
   });
 });
 
+let drawerLoadSeq = 0;
+
 async function loadExtendedDrawerData() {
   if (!props.saveId) return;
+  const seq = ++drawerLoadSeq;
   const sid = encodeURIComponent(props.saveId);
-  try {
-    const [lc, lk, fv, bd, wb] = await Promise.all([
-      apiRequest<any>(`/saves/${sid}/lifecycle/status`),
-      apiRequest<any>(`/saves/${sid}/looks`),
-      apiRequest<any>(`/saves/${sid}/fav`),
-      apiRequest<any>(`/saves/${sid}/bed`),
-      props.worldBook
-        ? apiRequest<{ entries: WorldbookEntryItem[] }>(`/worlds/${encodeURIComponent(props.worldBook)}/entries`).catch(() => ({ entries: [] }))
-        : Promise.resolve({ entries: [] }),
-    ]);
-    lifecycleInfo.value = lc;
-    looksMap.value = lk.looks || {};
-    favItems.value = fv.items || [];
-    bedLayers.value = bd.bed || null;
-    wbEntries.value = wb.entries || [];
-  } catch {
-    // ignore partial failures when save is brand new
-  }
+  const [lc, lk, fv, bd, wb] = await Promise.all([
+    apiRequest<any>(`/saves/${sid}/lifecycle/status`).catch(() => null),
+    apiRequest<any>(`/saves/${sid}/looks`).catch(() => ({ looks: {} })),
+    apiRequest<any>(`/saves/${sid}/fav`).catch(() => ({ items: [] })),
+    apiRequest<any>(`/saves/${sid}/bed`).catch(() => ({ bed: null })),
+    props.worldBook
+      ? apiRequest<{ entries: WorldbookEntryItem[] }>(`/worlds/${encodeURIComponent(props.worldBook)}/entries`).catch(() => ({ entries: [] }))
+      : Promise.resolve({ entries: [] }),
+  ]);
+  if (seq !== drawerLoadSeq) return;
+  lifecycleInfo.value = lc;
+  looksMap.value = lk?.looks || {};
+  favItems.value = fv?.items || [];
+  bedLayers.value = bd?.bed || null;
+  wbEntries.value = wb?.entries || [];
 }
 
 async function runMaintenance(kind: 'dream' | 'compact' | 'tidy' | 'persona' | 'advance' | 'offwriter') {
@@ -124,28 +124,36 @@ async function runMaintenance(kind: 'dream' | 'compact' | 'tidy' | 'persona' | '
 
 async function rollbackTidy() {
   if (!props.saveId) return;
-  const res = await apiRequest<any>(`/saves/${encodeURIComponent(props.saveId)}/tidy/rollback`, {
-    method: 'POST',
-    body: {},
-  });
-  emit('toast', res.message || '已回滚上次档案整理');
-  await loadExtendedDrawerData();
-  emit('refresh-save');
+  try {
+    const res = await apiRequest<any>(`/saves/${encodeURIComponent(props.saveId)}/tidy/rollback`, {
+      method: 'POST',
+      body: {},
+    });
+    emit('toast', res.message || '已回滚上次档案整理');
+    await loadExtendedDrawerData();
+    emit('refresh-save');
+  } catch (err: any) {
+    emit('toast', `回滚失败：${err?.message || String(err)}`);
+  }
 }
 
 async function toggleDreamFlag(idx: number, field: 'locked' | 'tombstone') {
   if (!lifecycleInfo.value?.dream) return;
-  const rows = structuredClone(lifecycleInfo.value.dream.rows || []);
-  const row = rows[idx];
-  if (!row) return;
-  row[field] = !row[field];
-  if (field === 'tombstone' && row.tombstone) row.locked = true;
-  const res = await apiRequest<any>(`/saves/${encodeURIComponent(props.saveId)}/dream`, {
-    method: 'PUT',
-    body: { rows, done: lifecycleInfo.value.dream.done },
-  });
-  lifecycleInfo.value.dream = res.dream;
-  emit('toast', field === 'tombstone' ? '已更新画像屏蔽状态' : '已更新画像锁定状态');
+  try {
+    const rows = structuredClone(lifecycleInfo.value.dream.rows || []);
+    const row = rows[idx];
+    if (!row) return;
+    row[field] = !row[field];
+    if (field === 'tombstone' && row.tombstone) row.locked = true;
+    const res = await apiRequest<any>(`/saves/${encodeURIComponent(props.saveId)}/dream`, {
+      method: 'PUT',
+      body: { rows, done: lifecycleInfo.value.dream.done },
+    });
+    lifecycleInfo.value.dream = res.dream;
+    emit('toast', field === 'tombstone' ? '已更新画像屏蔽状态' : '已更新画像锁定状态');
+  } catch (err: any) {
+    emit('toast', `更新画像失败：${err?.message || String(err)}`);
+  }
 }
 
 function startEditLook(name: string) {
@@ -159,29 +167,42 @@ function startEditLook(name: string) {
 }
 
 async function saveLookManual(name: string) {
-  await apiRequest(`/saves/${encodeURIComponent(props.saveId)}/looks/${encodeURIComponent(name)}`, {
-    method: 'PATCH',
-    body: lookDraft.value,
-  });
-  editingLookChar.value = '';
-  emit('toast', `已保存「${name}」外观设定并锁定`);
-  await loadExtendedDrawerData();
+  try {
+    await apiRequest(`/saves/${encodeURIComponent(props.saveId)}/looks/${encodeURIComponent(name)}`, {
+      method: 'PATCH',
+      body: lookDraft.value,
+    });
+    editingLookChar.value = '';
+    emit('toast', `已保存「${name}」外观设定并锁定`);
+    await loadExtendedDrawerData();
+  } catch (err: any) {
+    emit('toast', `保存外观失败：${err?.message || String(err)}`);
+  }
 }
 
 async function loadOffscreenChar(name: string) {
   offscreenChar.value = name;
-  const res = await apiRequest<any>(
-    `/saves/${encodeURIComponent(props.saveId)}/offscreen?char=${encodeURIComponent(name)}`,
-  );
-  offscreenItems.value = res.items || [];
+  try {
+    const res = await apiRequest<any>(
+      `/saves/${encodeURIComponent(props.saveId)}/offscreen/${encodeURIComponent(name)}`,
+    );
+    offscreenItems.value = res.items || [];
+  } catch (err: any) {
+    offscreenItems.value = [];
+    emit('toast', `读取场外动态失败：${err?.message || String(err)}`);
+  }
 }
 
 async function deleteFav(id: string) {
-  await apiRequest(`/saves/${encodeURIComponent(props.saveId)}/fav/${encodeURIComponent(id)}`, {
-    method: 'DELETE',
-  });
-  emit('toast', '已移出收藏');
-  await loadExtendedDrawerData();
+  try {
+    await apiRequest(`/saves/${encodeURIComponent(props.saveId)}/fav/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    emit('toast', '已移出收藏');
+    await loadExtendedDrawerData();
+  } catch (err: any) {
+    emit('toast', `移出收藏失败：${err?.message || String(err)}`);
+  }
 }
 
 function openWorldbookTab() {
@@ -190,7 +211,16 @@ function openWorldbookTab() {
 
 watch(
   () => [props.saveId, props.worldBook],
-  () => void loadExtendedDrawerData(),
+  ([newSaveId], [oldSaveId]) => {
+    if (newSaveId !== oldSaveId) {
+      offscreenChar.value = '';
+      offscreenItems.value = [];
+      editingLookChar.value = '';
+      readingWbEntry.value = null;
+      wbSearch.value = '';
+    }
+    void loadExtendedDrawerData();
+  },
   { immediate: true },
 );
 
@@ -527,7 +557,8 @@ defineExpose({ reload: loadExtendedDrawerData, openWorldbookTab });
             <button
               v-for="(_meta, name) in lifecycleInfo.offscreen.characters"
               :key="name"
-              class="px-2 py-1 rounded-lg nm-soft border cursor-pointer text-[11px]"
+              class="px-2 py-1 rounded-lg border cursor-pointer text-[11px]"
+              :style="offscreenChar === String(name) ? 'background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent)' : 'border-color: var(--border)'"
               @click="loadOffscreenChar(String(name))"
             >
               {{ name }}
@@ -589,6 +620,7 @@ defineExpose({ reload: loadExtendedDrawerData, openWorldbookTab });
           :vars-snapshot="varsObj"
           @vars-updated="emit('vars-updated', $event)"
           @send-turn="emit('send-turn', $event)"
+          @toast="emit('toast', $event)"
         />
       </template>
     </div>

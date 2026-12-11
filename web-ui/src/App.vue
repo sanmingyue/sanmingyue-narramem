@@ -482,13 +482,17 @@ function startEditTurnBody(t: TurnItem) {
 
 async function saveEditedTurnBody(turnNum: number) {
   if (!currentSaveId.value) return;
-  await apiRequest(`/saves/${encodeURIComponent(currentSaveId.value)}/turns/${turnNum}`, {
-    method: 'PATCH',
-    body: { body: editingBodyDraft.value },
-  });
-  editingTurn.value = null;
-  showToast(`已保存${formatTurnLabel(turnNum)}正文修改`, 'success');
-  await openSave(currentSaveId.value);
+  try {
+    await apiRequest(`/saves/${encodeURIComponent(currentSaveId.value)}/turns/${turnNum}`, {
+      method: 'PATCH',
+      body: { body: editingBodyDraft.value },
+    });
+    editingTurn.value = null;
+    showToast(`已保存${formatTurnLabel(turnNum)}正文修改`, 'success');
+    await openSave(currentSaveId.value, false);
+  } catch (err: any) {
+    showToast(`保存正文失败：${err?.message || String(err)}`, 'warning');
+  }
 }
 
 function onWorldChange() {
@@ -566,50 +570,85 @@ function onSelectPreset(name: string) {
   void refreshExtensions();
 }
 
-async function openSave(saveId: string, touch = true) {
+let openSaveSeq = 0;
+let activeStreamAbort: AbortController | null = null;
+
+function clearIllusObjectUrls() {
+  for (const list of Object.values(turnIllusUrls.value)) {
+    for (const item of list || []) {
+      if (item.url && item.url.startsWith('blob:')) URL.revokeObjectURL(item.url);
+    }
+  }
+  turnIllusUrls.value = {};
+}
+
+async function openSave(saveId: string, touch = true, opts: { silent?: boolean } = {}) {
+  const isSwitch = currentSaveId.value !== saveId;
+  const seq = ++openSaveSeq;
   currentSaveId.value = saveId;
-  nav.value = 'play';
-  cardFaces.value = [];
-  panelButtonsMap.value = {};
-  varSchema.value = null;
-  const sid = encodeURIComponent(saveId);
-  const [data, facesRes] = await Promise.all([
-    apiRequest<any>(`/saves/${sid}/turns${touch ? '?touch=1' : ''}`),
-    apiRequest<any>(`/saves/${sid}/card-faces`).catch(() => ({ panels: [] })),
-  ]);
-  saveConfig.value = data.config;
-  turns.value = data.turns || [];
-  sceneText.value = data.scene || '';
-  varsObj.value = data.vars || {};
-  varSchema.value = data.varSchema || null;
-  characters.value = data.characters || [];
-  staleList.value = data.stale || [];
-  bodyStyles.value = data.bodyStyles || [];
-  cardFaces.value = facesRes.panels || [];
-  if (!lensHerChar.value && presentNpcNames.value.length > 0) {
-    lensHerChar.value = presentNpcNames.value[0]!;
+  if (!opts.silent) nav.value = 'play';
+  if (isSwitch) {
+    cardFaces.value = [];
+    panelButtonsMap.value = {};
+    varSchema.value = null;
+    editingTurn.value = null;
+    selectedQuote.value = null;
+    rawPlainViewTurn.value = null;
+    codeViewTurn.value = null;
+    lensHerChar.value = '';
+    clearIllusObjectUrls();
   }
-  if (touch) {
-    // 静默刷新精准 MRU 排序，让刚切入的卡/存档立刻排到最前
-    apiRequest<any>('/saves')
-      .then((s) => {
-        saves.value = s.saves || [];
-        activeCards.value = s.activeCards || [];
-      })
-      .catch(() => {});
+  try {
+    const sid = encodeURIComponent(saveId);
+    const [data, facesRes] = await Promise.all([
+      apiRequest<any>(`/saves/${sid}/turns${touch ? '?touch=1' : ''}`),
+      apiRequest<any>(`/saves/${sid}/card-faces`).catch(() => ({ panels: [] })),
+    ]);
+    if (seq !== openSaveSeq) return; // 防止快速切换存档时旧响应覆盖新存档
+    saveConfig.value = data.config;
+    turns.value = data.turns || [];
+    sceneText.value = data.scene || '';
+    varsObj.value = data.vars || {};
+    varSchema.value = data.varSchema || null;
+    characters.value = data.characters || [];
+    staleList.value = data.stale || [];
+    bodyStyles.value = data.bodyStyles || [];
+    cardFaces.value = facesRes.panels || [];
+    if ((!lensHerChar.value || isSwitch) && presentNpcNames.value.length > 0) {
+      lensHerChar.value = presentNpcNames.value[0]!;
+    }
+    if (touch) {
+      // 静默刷新精准 MRU 排序，让刚切入的卡/存档立刻排到最前
+      apiRequest<any>('/saves')
+        .then((s) => {
+          saves.value = s.saves || [];
+          activeCards.value = s.activeCards || [];
+        })
+        .catch(() => {});
+    }
+    await drawerRef.value?.reload?.();
+    void refreshExtensions();
+    if (!opts.silent || isSwitch) {
+      await scrollToBottom();
+    }
+  } catch (err: any) {
+    if (!opts.silent) {
+      showToast(`打开存档失败：${err?.message || String(err)}`, 'warning');
+    }
   }
-  await drawerRef.value?.reload?.();
-  void refreshExtensions();
-  await scrollToBottom();
 }
 
 async function toggleSavePin(s: SaveItem) {
-  await apiRequest(`/saves/${encodeURIComponent(s.saveId)}`, {
-    method: 'PATCH',
-    body: { pinned: !s.pinned },
-  });
-  await refreshAll(false);
-  showToast(s.pinned ? '已取消置顶' : '已置顶该存档', 'info');
+  try {
+    await apiRequest(`/saves/${encodeURIComponent(s.saveId)}`, {
+      method: 'PATCH',
+      body: { pinned: !s.pinned },
+    });
+    await refreshAll(false);
+    showToast(s.pinned ? '已取消置顶' : '已置顶该存档', 'info');
+  } catch (err: any) {
+    showToast(`操作失败：${err?.message || String(err)}`, 'warning');
+  }
 }
 
 function startRenameSave(s: SaveItem) {
@@ -621,32 +660,55 @@ async function commitRenameSave(saveId: string) {
   const name = renameDraft.value.trim();
   renamingSaveId.value = '';
   if (!name) return;
-  await apiRequest(`/saves/${encodeURIComponent(saveId)}`, {
-    method: 'PATCH',
-    body: { displayName: name },
-  });
-  await refreshAll(false);
-  showToast('已更新存档名称', 'success');
+  try {
+    await apiRequest(`/saves/${encodeURIComponent(saveId)}`, {
+      method: 'PATCH',
+      body: { displayName: name },
+    });
+    await refreshAll(false);
+    showToast('已更新存档名称', 'success');
+  } catch (err: any) {
+    showToast(`重命名失败：${err?.message || String(err)}`, 'warning');
+  }
 }
 
 async function deleteSave(saveId: string) {
-  await apiRequest(`/saves/${encodeURIComponent(saveId)}`, { method: 'DELETE' });
-  if (currentSaveId.value === saveId) {
-    currentSaveId.value = '';
-    saveConfig.value = null;
-    turns.value = [];
+  try {
+    await apiRequest(`/saves/${encodeURIComponent(saveId)}`, { method: 'DELETE' });
+    if (currentSaveId.value === saveId) {
+      currentSaveId.value = '';
+      saveConfig.value = null;
+      turns.value = [];
+    }
+    await refreshAll(false);
+    showToast('已删除该存档', 'info');
+  } catch (err: any) {
+    showToast(`删除存档失败：${err?.message || String(err)}`, 'warning');
   }
-  await refreshAll(false);
-  showToast('已删除该存档', 'info');
 }
 
 async function toggleWorldFavorite(payload: { worldName: string; favorite: boolean }) {
-  await apiRequest(`/worlds/${encodeURIComponent(payload.worldName)}/meta`, {
-    method: 'PATCH',
-    body: { favorite: payload.favorite },
-  });
-  await refreshAll(false);
-  showToast(payload.favorite ? `已收藏「${payload.worldName}」` : `已取消收藏「${payload.worldName}」`, 'info');
+  try {
+    await apiRequest(`/worlds/${encodeURIComponent(payload.worldName)}/meta`, {
+      method: 'PATCH',
+      body: { favorite: payload.favorite },
+    });
+    await refreshAll(false);
+    showToast(payload.favorite ? `已收藏「${payload.worldName}」` : `已取消收藏「${payload.worldName}」`, 'info');
+  } catch (err: any) {
+    showToast(`收藏操作失败：${err?.message || String(err)}`, 'warning');
+  }
+}
+
+async function deleteWorldCard(worldName: string) {
+  try {
+    await apiRequest(`/worlds/${encodeURIComponent(worldName)}`, { method: 'DELETE' });
+    if (newWorld.value === worldName) newWorld.value = '';
+    await refreshAll(false);
+    showToast(`已删除角色卡「${worldName}」`, 'info');
+  } catch (err: any) {
+    showToast(`删除角色卡失败：${err?.message || String(err)}`, 'warning');
+  }
 }
 
 function openNewGameForWorld(worldName: string) {
@@ -686,7 +748,17 @@ async function createNewSave() {
 
 async function stopCurrentTurn() {
   if (!currentSaveId.value) return;
-  await apiRequest(`/saves/${encodeURIComponent(currentSaveId.value)}/stop`, { method: 'POST', body: {} });
+  try {
+    activeStreamAbort?.abort();
+  } catch {
+    // ignore
+  }
+  activeStreamAbort = null;
+  try {
+    await apiRequest(`/saves/${encodeURIComponent(currentSaveId.value)}/stop`, { method: 'POST', body: {} });
+  } catch {
+    // ignore
+  }
   isGenerating.value = false;
   phaseText.value = '';
   showToast('已停止本轮生成', 'info');
@@ -704,6 +776,7 @@ async function sendTurn(opts: { text?: string; redo?: number; ask?: string; narr
     : '';
   if (!text && !opts.redo) return;
 
+  const targetSaveId = currentSaveId.value;
   isGenerating.value = true;
   errorBanner.value = '';
   streamingBody.value = '';
@@ -714,9 +787,12 @@ async function sendTurn(opts: { text?: string; redo?: number; ask?: string; narr
     nextTick(autoResizeInput);
   }
 
+  const ac = new AbortController();
+  activeStreamAbort = ac;
+
   try {
     const payload: Record<string, unknown> = {
-      saveId: currentSaveId.value,
+      saveId: targetSaveId,
       text,
       redo: opts.redo,
       ask: opts.ask,
@@ -727,7 +803,7 @@ async function sendTurn(opts: { text?: string; redo?: number; ask?: string; narr
       autoMuteConflicts: true,
     };
 
-    for await (const ev of streamNdjson<any>('/turn', payload)) {
+    for await (const ev of streamNdjson<any>('/turn', payload, ac.signal)) {
       if (ev.type === 'phase') phaseText.value = ev.text;
       else if (ev.type === 'think') streamingThink.value += ev.text;
       else if (ev.type === 'delta') {
@@ -741,14 +817,24 @@ async function sendTurn(opts: { text?: string; redo?: number; ask?: string; narr
         streamingBody.value = '';
         streamingThink.value = '';
         phaseText.value = '正文已更新，后台叙忆正在同步状态…';
-        await openSave(currentSaveId.value);
-        setTimeout(() => currentSaveId.value && openSave(currentSaveId.value), 4000);
-        setTimeout(() => currentSaveId.value && openSave(currentSaveId.value), 10000);
+        if (currentSaveId.value === targetSaveId) {
+          await openSave(targetSaveId, false);
+          const silentRefresh = () => {
+            if (currentSaveId.value === targetSaveId && !isGenerating.value && editingTurn.value === null) {
+              void openSave(targetSaveId, false, { silent: true });
+            }
+          };
+          setTimeout(silentRefresh, 4000);
+          setTimeout(silentRefresh, 10000);
+        }
       }
     }
   } catch (err: any) {
-    errorBanner.value = err?.message || String(err);
+    if (err?.name !== 'AbortError') {
+      errorBanner.value = err?.message || String(err);
+    }
   } finally {
+    if (activeStreamAbort === ac) activeStreamAbort = null;
     isGenerating.value = false;
     setTimeout(() => {
       if (!isGenerating.value) phaseText.value = '';
@@ -758,22 +844,30 @@ async function sendTurn(opts: { text?: string; redo?: number; ask?: string; narr
 
 async function runLens(mode: 'hold' | 'zoom' | 'her', turnNum?: number, quote?: string) {
   if (!currentSaveId.value || isGenerating.value || turns.value.length === 0) return;
+  const targetSaveId = currentSaveId.value;
   const targetTurn = turnNum ?? turns.value[turns.value.length - 1]!.turn;
   isGenerating.value = true;
   errorBanner.value = '';
   streamingBody.value = '';
   phaseText.value = mode === 'hold' ? '正在慢镜头展开当前画面…' : mode === 'zoom' ? '正在特写续写选中句…' : '正在切换角色视角补写…';
 
+  const ac = new AbortController();
+  activeStreamAbort = ac;
+
   try {
-    for await (const ev of streamNdjson<any>('/lens', {
-      saveId: currentSaveId.value,
-      turn: targetTurn,
-      lensMode: mode,
-      words: lensWords.value,
-      quote: quote || selectedQuote.value?.text,
-      targetChar: lensHerChar.value || presentNpcNames.value[0] || '',
-      appendToTurn: true,
-    })) {
+    for await (const ev of streamNdjson<any>(
+      '/lens',
+      {
+        saveId: targetSaveId,
+        turn: targetTurn,
+        lensMode: mode,
+        words: lensWords.value,
+        quote: quote || selectedQuote.value?.text,
+        targetChar: lensHerChar.value || presentNpcNames.value[0] || '',
+        appendToTurn: true,
+      },
+      ac.signal,
+    )) {
       if (ev.type === 'phase') phaseText.value = ev.text;
       else if (ev.type === 'delta') {
         streamingBody.value += ev.text;
@@ -784,12 +878,17 @@ async function runLens(mode: 'hold' | 'zoom' | 'her', turnNum?: number, quote?: 
         streamingBody.value = '';
         selectedQuote.value = null;
         showToast(`补写内容已追加至${formatTurnLabel(targetTurn)}`, 'success');
-        await openSave(currentSaveId.value);
+        if (currentSaveId.value === targetSaveId) {
+          await openSave(targetSaveId, false);
+        }
       }
     }
   } catch (err: any) {
-    errorBanner.value = err?.message || String(err);
+    if (err?.name !== 'AbortError') {
+      errorBanner.value = err?.message || String(err);
+    }
   } finally {
+    if (activeStreamAbort === ac) activeStreamAbort = null;
     isGenerating.value = false;
     phaseText.value = '';
   }
@@ -797,13 +896,17 @@ async function runLens(mode: 'hold' | 'zoom' | 'her', turnNum?: number, quote?: 
 
 async function favoriteSentence(turnNum: number, sentence: string) {
   if (!currentSaveId.value || !sentence.trim()) return;
-  await apiRequest(`/saves/${encodeURIComponent(currentSaveId.value)}/fav`, {
-    method: 'POST',
-    body: { turn: turnNum, text: sentence.trim() },
-  });
-  showToast('已加入收藏夹', 'success');
-  selectedQuote.value = null;
-  await drawerRef.value?.reload?.();
+  try {
+    await apiRequest(`/saves/${encodeURIComponent(currentSaveId.value)}/fav`, {
+      method: 'POST',
+      body: { turn: turnNum, text: sentence.trim() },
+    });
+    showToast('已加入收藏夹', 'success');
+    selectedQuote.value = null;
+    await drawerRef.value?.reload?.();
+  } catch (err: any) {
+    showToast(`收藏失败：${err?.message || String(err)}`, 'warning');
+  }
 }
 
 async function drawTurnIllus(turnNum: number, reroll = false) {
@@ -847,6 +950,10 @@ async function drawTurnIllus(turnNum: number, reroll = false) {
       }
       urls.push({ url: URL.createObjectURL(blob), seed: usedSeed, caption: blk.caption });
     }
+    const oldList = turnIllusUrls.value[`T${turnNum}`] || [];
+    for (const item of oldList) {
+      if (item.url && item.url.startsWith('blob:')) URL.revokeObjectURL(item.url);
+    }
     turnIllusUrls.value[`T${turnNum}`] = urls;
   } catch (err: any) {
     showToast(`插画失败：${err?.message || String(err)}`, 'warning');
@@ -857,42 +964,54 @@ async function drawTurnIllus(turnNum: number, reroll = false) {
 
 async function switchVersion(turnNum: number, nextNth: number) {
   if (!currentSaveId.value) return;
-  await apiRequest(`/saves/${encodeURIComponent(currentSaveId.value)}/version`, {
-    method: 'POST',
-    body: { turn: turnNum, nth: nextNth },
-  });
-  await openSave(currentSaveId.value);
-  showToast(`已切换至第 ${nextNth} 版`, 'info');
+  try {
+    await apiRequest(`/saves/${encodeURIComponent(currentSaveId.value)}/version`, {
+      method: 'POST',
+      body: { turn: turnNum, nth: nextNth },
+    });
+    await openSave(currentSaveId.value, false);
+    showToast(`已切换至第 ${nextNth} 版`, 'info');
+  } catch (err: any) {
+    showToast(`切换版本失败：${err?.message || String(err)}`, 'warning');
+  }
 }
 
 async function doRewind(toTurn: number) {
   if (!currentSaveId.value) return;
-  await apiRequest(`/saves/${encodeURIComponent(currentSaveId.value)}/rewind`, {
-    method: 'POST',
-    body: { toTurn },
-  });
-  await openSave(currentSaveId.value);
-  showToast(`已退回至${formatTurnLabel(toTurn)}`, 'success');
+  try {
+    await apiRequest(`/saves/${encodeURIComponent(currentSaveId.value)}/rewind`, {
+      method: 'POST',
+      body: { toTurn },
+    });
+    await openSave(currentSaveId.value, false);
+    showToast(`已退回至${formatTurnLabel(toTurn)}`, 'success');
+  } catch (err: any) {
+    showToast(`退回失败：${err?.message || String(err)}`, 'warning');
+  }
 }
 
 async function saveNaiSettings() {
-  const res = await apiRequest<any>('/visual/nai-config', {
-    method: 'POST',
-    body: {
-      model: naiConfig.value.model,
-      width: Number(naiConfig.value.width),
-      height: Number(naiConfig.value.height),
-      steps: Number(naiConfig.value.steps),
-      scale: Number(naiConfig.value.scale),
-      artistPrefix: naiConfig.value.artistPrefix,
-      negativePrompt: naiConfig.value.negativePrompt,
-      ...(naiConfig.value.token?.trim() ? { token: naiConfig.value.token.trim() } : {}),
-    },
-  });
-  naiConfig.value.token = '';
-  naiWarning.value = res.freeTierWarning || '';
-  showToast('NovelAI 插画参数已保存', 'success');
-  await refreshAll(false);
+  try {
+    const res = await apiRequest<any>('/visual/nai-config', {
+      method: 'POST',
+      body: {
+        model: naiConfig.value.model,
+        width: Number(naiConfig.value.width),
+        height: Number(naiConfig.value.height),
+        steps: Number(naiConfig.value.steps),
+        scale: Number(naiConfig.value.scale),
+        artistPrefix: naiConfig.value.artistPrefix,
+        negativePrompt: naiConfig.value.negativePrompt,
+        ...(naiConfig.value.token?.trim() ? { token: naiConfig.value.token.trim() } : {}),
+      },
+    });
+    naiConfig.value.token = '';
+    naiWarning.value = res.freeTierWarning || '';
+    showToast('NovelAI 插画参数已保存', 'success');
+    await refreshAll(false);
+  } catch (err: any) {
+    showToast(`保存插画参数失败：${err?.message || String(err)}`, 'warning');
+  }
 }
 
 async function checkNaiQuota() {
@@ -980,7 +1099,7 @@ async function applyPluginUpdateNow() {
     }
     showToast('更新完成！请重启 SillyTavern 以生效', 'success');
   } catch (err: any) {
-    showToast(`自动更新失败：${err?.message || String(err)}`, 'error');
+    showToast(`自动更新失败：${err?.message || String(err)}`, 'warning');
   } finally {
     applyingUpdate.value = false;
   }
@@ -991,17 +1110,21 @@ async function confirmTakeoverAction() {
   if (!act) return;
   pendingTakeoverAction.value = null;
   const enable = act === 'enable';
-  const res = await apiRequest<any>(`/kernel/takeover/${enable ? 'enable' : 'disable'}`, {
-    method: 'POST',
-    body: {},
-  });
-  showToast(
-    enable
-      ? '已设为默认打开叙忆，请重启 SillyTavern 生效'
-      : `已还原原版 SillyTavern 入口（${res.restoreMode}），请重启生效`,
-    'success',
-  );
-  await refreshAll(false);
+  try {
+    const res = await apiRequest<any>(`/kernel/takeover/${enable ? 'enable' : 'disable'}`, {
+      method: 'POST',
+      body: {},
+    });
+    showToast(
+      enable
+        ? '已设为默认打开叙忆，请重启 SillyTavern 生效'
+        : `已还原原版 SillyTavern 入口（${res.restoreMode}），请重启生效`,
+      'success',
+    );
+    await refreshAll(false);
+  } catch (err: any) {
+    showToast(`入口切换失败：${err?.message || String(err)}`, 'warning');
+  }
 }
 
 function toggleUnmuteConflict(id: string) {
@@ -1236,7 +1359,7 @@ onBeforeUnmount(() => {
                     <span class="truncate cursor-pointer" @click="openSave(s.saveId, true)">
                       {{ s.userRole }} · {{ formatRelativeTime(s.lastPlayedAt || s.updatedAt) }}
                     </span>
-                    <div class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition shrink-0">
+                    <div class="flex items-center gap-0.5 opacity-60 group-hover:opacity-100 transition shrink-0">
                       <button class="p-0.5 rounded hover:bg-white/10 cursor-pointer" :title="s.pinned ? '取消置顶' : '置顶'" @click.stop="toggleSavePin(s)">
                         <NmIcon name="star" :size="10" :style="s.pinned ? 'color: var(--accent)' : ''" />
                       </button>
@@ -1244,7 +1367,12 @@ onBeforeUnmount(() => {
                         <NmIcon name="edit" :size="10" />
                       </button>
                       <NmPopconfirm title="删除这个存档？" desc="删除后该存档的对话记录与记忆快照将无法恢复。" confirm-text="确认删除" danger @confirm="deleteSave(s.saveId)">
-                        <button class="p-0.5 rounded hover:bg-white/10 cursor-pointer" style="color: var(--danger)" title="删除存档" @click.stop>
+                        <button
+                          data-testid="btn-delete-save"
+                          class="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+                          style="color: var(--danger)"
+                          title="删除存档"
+                        >
                           <NmIcon name="trash" :size="10" />
                         </button>
                       </NmPopconfirm>
@@ -1256,30 +1384,55 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 视图 B：按最近游玩时间线（超出 20 条按需加载更多） -->
+        <!-- 视图 B：按最近游玩时间线（超出 20 条按需加载更多，同样支持置顶/重命名/删除） -->
         <div v-else class="flex-1 overflow-y-auto space-y-1.5 pr-0.5">
           <div v-if="filteredSaves.length === 0" class="text-xs py-6 text-center" style="color: var(--fg-muted)">
             暂无对话记录
           </div>
-          <button
+          <div
             v-for="s in filteredSaves.slice(0, saveListLimit)"
             :key="s.saveId"
-            :class="['nm-save-item w-full text-left px-3 py-2 rounded-xl border cursor-pointer', currentSaveId === s.saveId ? 'active' : 'nm-soft']"
-            @click="openSave(s.saveId, true)"
+            :class="['nm-save-item group w-full text-left px-3 py-2 rounded-xl border transition', currentSaveId === s.saveId ? 'active' : 'nm-soft']"
           >
-            <div class="flex items-center justify-between gap-2">
-              <span class="inline-flex items-center gap-1 text-[12.5px] font-medium truncate" style="color: var(--fg-strong)">
-                <NmIcon v-if="s.pinned" name="star" :size="10" style="color: var(--accent)" />
-                <span class="truncate">{{ s.displayName || s.saveId }}</span>
-              </span>
-              <span class="text-[10.5px] shrink-0" style="color: var(--accent)">
-                {{ formatTurnLabel(s.lastTurn ?? s.turns ?? 0) }}
-              </span>
+            <div v-if="renamingSaveId === s.saveId" class="flex items-center gap-1">
+              <input
+                v-model="renameDraft"
+                class="flex-1 min-w-0 nm-surface border rounded px-1.5 py-0.5 text-[11px]"
+                @keydown.enter="commitRenameSave(s.saveId)"
+                @keydown.esc="renamingSaveId = ''"
+              />
+              <button class="text-[10px] px-1.5 py-0.5 rounded cursor-pointer" style="background: var(--accent); color: var(--accent-ink)" @click="commitRenameSave(s.saveId)">存</button>
             </div>
-            <div class="text-[10.5px] mt-0.5 truncate" style="color: var(--fg-muted)">
-              {{ s.worldBook }} · {{ s.userRole }} · {{ formatRelativeTime(s.lastPlayedAt || s.updatedAt) }}
-            </div>
-          </button>
+            <template v-else>
+              <div class="flex items-center justify-between gap-2 cursor-pointer" @click="openSave(s.saveId, true)">
+                <span class="inline-flex items-center gap-1 text-[12.5px] font-medium truncate" style="color: var(--fg-strong)">
+                  <NmIcon v-if="s.pinned" name="star" :size="10" style="color: var(--accent)" />
+                  <span class="truncate">{{ s.displayName || s.saveId }}</span>
+                </span>
+                <span class="text-[10.5px] shrink-0" style="color: var(--accent)">
+                  {{ formatTurnLabel(s.lastTurn ?? s.turns ?? 0) }}
+                </span>
+              </div>
+              <div class="flex items-center justify-between gap-1 mt-0.5 text-[10.5px]" style="color: var(--fg-muted)">
+                <span class="truncate cursor-pointer" @click="openSave(s.saveId, true)">
+                  {{ s.worldBook }} · {{ s.userRole }} · {{ formatRelativeTime(s.lastPlayedAt || s.updatedAt) }}
+                </span>
+                <div class="flex items-center gap-0.5 opacity-60 group-hover:opacity-100 transition shrink-0">
+                  <button class="p-0.5 rounded hover:bg-white/10 cursor-pointer" :title="s.pinned ? '取消置顶' : '置顶'" @click.stop="toggleSavePin(s)">
+                    <NmIcon name="star" :size="10" :style="s.pinned ? 'color: var(--accent)' : ''" />
+                  </button>
+                  <button class="p-0.5 rounded hover:bg-white/10 cursor-pointer" title="重命名存档" @click.stop="startRenameSave(s)">
+                    <NmIcon name="edit" :size="10" />
+                  </button>
+                  <NmPopconfirm title="删除这个存档？" desc="删除后该存档的对话记录与记忆快照将无法恢复。" confirm-text="确认删除" danger @confirm="deleteSave(s.saveId)">
+                    <button class="p-0.5 rounded hover:bg-white/10 cursor-pointer" style="color: var(--danger)" title="删除存档">
+                      <NmIcon name="trash" :size="10" />
+                    </button>
+                  </NmPopconfirm>
+                </div>
+              </div>
+            </template>
+          </div>
           <button
             v-if="filteredSaves.length > saveListLimit"
             class="w-full py-1.5 text-[11px] rounded-lg border nm-soft cursor-pointer"
@@ -1434,22 +1587,50 @@ onBeforeUnmount(() => {
                 开启新对话
               </button>
             </div>
-            <button
+            <div
               v-for="s in filteredSaves"
               :key="s.saveId"
-              class="w-full text-left p-3.5 rounded-xl border cursor-pointer nm-soft"
-              @click="openSave(s.saveId)"
+              class="w-full text-left p-3.5 rounded-xl border nm-soft space-y-1.5"
             >
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-sm font-medium truncate" style="color: var(--fg-strong)">{{ s.saveId }}</span>
-                <span class="text-[11px] shrink-0" style="color: var(--accent)">
-                  {{ formatTurnLabel(s.lastTurn ?? s.turns ?? 0) }}
-                </span>
+              <div v-if="renamingSaveId === s.saveId" class="flex items-center gap-1.5">
+                <input
+                  v-model="renameDraft"
+                  class="flex-1 min-w-0 nm-surface border rounded-lg px-2 py-1 text-xs"
+                  @keydown.enter="commitRenameSave(s.saveId)"
+                  @keydown.esc="renamingSaveId = ''"
+                />
+                <button class="text-xs px-2.5 py-1 rounded-lg cursor-pointer" style="background: var(--accent); color: var(--accent-ink)" @click="commitRenameSave(s.saveId)">保存</button>
               </div>
-              <div class="text-xs mt-1 truncate" style="color: var(--fg-muted)">
-                {{ s.worldBook }} · {{ s.userRole }}
-              </div>
-            </button>
+              <template v-else>
+                <div class="flex items-center justify-between gap-2 cursor-pointer" @click="openSave(s.saveId)">
+                  <span class="inline-flex items-center gap-1 text-sm font-medium truncate" style="color: var(--fg-strong)">
+                    <NmIcon v-if="s.pinned" name="star" :size="12" style="color: var(--accent)" />
+                    <span class="truncate">{{ s.displayName || s.saveId }}</span>
+                  </span>
+                  <span class="text-[11px] shrink-0" style="color: var(--accent)">
+                    {{ formatTurnLabel(s.lastTurn ?? s.turns ?? 0) }}
+                  </span>
+                </div>
+                <div class="flex items-center justify-between gap-2 text-xs" style="color: var(--fg-muted)">
+                  <span class="truncate cursor-pointer" @click="openSave(s.saveId)">
+                    {{ s.worldBook }} · {{ s.userRole }}
+                  </span>
+                  <div class="flex items-center gap-1 shrink-0">
+                    <button class="p-1 rounded hover:bg-white/10 cursor-pointer" :title="s.pinned ? '取消置顶' : '置顶'" @click.stop="toggleSavePin(s)">
+                      <NmIcon name="star" :size="12" :style="s.pinned ? 'color: var(--accent)' : ''" />
+                    </button>
+                    <button class="p-1 rounded hover:bg-white/10 cursor-pointer" title="重命名存档" @click.stop="startRenameSave(s)">
+                      <NmIcon name="edit" :size="12" />
+                    </button>
+                    <NmPopconfirm title="删除这个存档？" desc="删除后该存档的对话记录与记忆快照将无法恢复。" confirm-text="确认删除" danger @confirm="deleteSave(s.saveId)">
+                      <button class="p-1 rounded hover:bg-white/10 cursor-pointer" style="color: var(--danger)" title="删除存档">
+                        <NmIcon name="trash" :size="12" />
+                      </button>
+                    </NmPopconfirm>
+                  </div>
+                </div>
+              </template>
+            </div>
           </div>
         </aside>
 
@@ -1835,9 +2016,9 @@ onBeforeUnmount(() => {
                   </figure>
                 </div>
 
-                <!-- 楼层克制操作条（退回接入 L4 Popconfirm 防误触！） -->
-                <div v-if="t.turn > 0" class="flex flex-wrap items-center gap-3.5 text-xs pt-0.5 opacity-60 hover:opacity-100 transition" style="color: var(--fg-muted)">
-                  <span v-if="getTurnVersionCount(t) > 1" class="inline-flex items-center gap-1">
+                <!-- 楼层克制操作条（开场白支持编辑与生图；正文楼支持切版/重写/生图/编辑/退回） -->
+                <div class="flex flex-wrap items-center gap-3.5 text-xs pt-0.5 opacity-60 hover:opacity-100 transition" style="color: var(--fg-muted)">
+                  <span v-if="t.turn > 0 && getTurnVersionCount(t) > 1" class="inline-flex items-center gap-1">
                     <button
                       class="p-0.5 rounded nm-soft cursor-pointer"
                       :disabled="getTurnVersionCurrent(t) <= 1"
@@ -1854,7 +2035,7 @@ onBeforeUnmount(() => {
                       <NmIcon name="chevron-right" :size="12" />
                     </button>
                   </span>
-                  <button class="inline-flex items-center gap-1 hover:underline cursor-pointer" :disabled="isGenerating" @click="sendTurn({ redo: t.turn })">
+                  <button v-if="t.turn > 0" class="inline-flex items-center gap-1 hover:underline cursor-pointer" :disabled="isGenerating" @click="sendTurn({ redo: t.turn })">
                     <NmIcon name="refresh" :size="12" />
                     <span>重写</span>
                   </button>
@@ -1871,6 +2052,7 @@ onBeforeUnmount(() => {
                     <span>编辑</span>
                   </button>
                   <NmPopconfirm
+                    v-if="t.turn > 0"
                     :title="`退回至${formatTurnLabel(t.turn)}？`"
                     desc="该楼之后的对话、变量与记忆状态将回退清除，无法撤销。"
                     confirm-text="确认退回"
@@ -2098,6 +2280,7 @@ onBeforeUnmount(() => {
         @import-st-card="importFromStLibrary"
         @upload-png="onUploadStPng"
         @toggle-favorite="toggleWorldFavorite"
+        @delete-world="deleteWorldCard"
       />
 
       <!-- ==================== 视图 3：酒馆式「预设 / 正则 / 脚本」工作台 ==================== -->

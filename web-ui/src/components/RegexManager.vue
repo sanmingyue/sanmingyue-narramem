@@ -212,7 +212,11 @@ async function importJson() {
       ? parsed
       : Array.isArray(parsed?.regex_scripts)
         ? parsed.regex_scripts
-        : [parsed];
+        : Array.isArray(parsed?.extensions?.regex_scripts)
+          ? parsed.extensions.regex_scripts
+          : Array.isArray(parsed?.extension_settings?.regex)
+            ? parsed.extension_settings.regex
+            : [parsed];
     const res = await apiRequest<any>('/extensions/regex/custom', {
       method: 'POST',
       body: { scripts: list },

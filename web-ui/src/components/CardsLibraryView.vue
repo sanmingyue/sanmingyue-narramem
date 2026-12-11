@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import NmIcon from './NmIcon.vue';
+import NmPopconfirm from './ui/NmPopconfirm.vue';
 import NmTooltip from './ui/NmTooltip.vue';
 
 export interface SaveSummaryBrief {
@@ -77,6 +78,7 @@ const emit = defineEmits<{
   (e: 'import-st-card', card: StLibraryCardItem): void;
   (e: 'upload-png', ev: Event): void;
   (e: 'toggle-favorite', payload: { worldName: string; favorite: boolean }): void;
+  (e: 'delete-world', worldName: string): void;
 }>();
 
 // 筛选、搜索、排序、视图密度与分页状态
@@ -221,6 +223,10 @@ const visibleActiveCards = computed(() =>
 
 watch([searchQuery, sourceTab, featureFilter, sortBy, pageSize], () => {
   currentPage.value = 1;
+});
+
+watch(totalPages, (tp) => {
+  if (currentPage.value > tp) currentPage.value = Math.max(1, tp);
 });
 </script>
 
@@ -589,6 +595,21 @@ watch([searchQuery, sourceTab, featureFilter, sortBy, pageSize], () => {
                   <NmIcon name="download" :size="11" />
                   <span>导出 PNG</span>
                 </a>
+                <NmPopconfirm
+                  :title="`删除叙忆角色卡「${item.world.name}」？`"
+                  desc="仅删除叙忆库内该卡目录，不会删除原版酒馆 PNG 或已有存档。"
+                  confirm-text="确认删除"
+                  danger
+                  @confirm="emit('delete-world', item.world.name)"
+                >
+                  <button
+                    class="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs border cursor-pointer"
+                    style="border-color: var(--border); color: var(--danger)"
+                    title="删除此卡"
+                  >
+                    <NmIcon name="trash" :size="11" />
+                  </button>
+                </NmPopconfirm>
               </div>
             </div>
           </article>
@@ -678,6 +699,21 @@ watch([searchQuery, sourceTab, featureFilter, sortBy, pageSize], () => {
               >
                 工坊
               </button>
+              <NmPopconfirm
+                :title="`删除叙忆角色卡「${item.world.name}」？`"
+                desc="仅删除叙忆库内该卡目录，不会删除原版酒馆 PNG。"
+                confirm-text="确认删除"
+                danger
+                @confirm="emit('delete-world', item.world.name)"
+              >
+                <button
+                  class="p-1.5 rounded-lg border cursor-pointer"
+                  style="border-color: var(--border); color: var(--danger)"
+                  title="删除此卡"
+                >
+                  <NmIcon name="trash" :size="11" />
+                </button>
+              </NmPopconfirm>
             </template>
             <template v-else>
               <button

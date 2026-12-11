@@ -241,6 +241,24 @@ export function registerRuntimeRoutes(
     }
   });
 
+  // 1d. 删除叙忆角色卡（仅删除 narramem/worlds/<卡名>，不动原版酒馆 PNG 与已有存档）
+  router.delete('/worlds/:world', async (req: Request, res: Response) => {
+    try {
+      const root = getUserNarramemRoot(req as unknown as StRequestLike, opts.dataRoot);
+      const worldName = sanitizeSegment(String(req.params.world || ''), 60);
+      const worldsRoot = path.resolve(root, 'worlds');
+      const worldDir = path.resolve(worldsRoot, worldName);
+      if (!worldDir.startsWith(worldsRoot + path.sep) || !(await exists(worldDir))) {
+        res.status(404).json({ ok: false, message: '角色卡不存在' });
+        return;
+      }
+      await fs.rm(worldDir, { recursive: true, force: true });
+      res.json({ ok: true, deleted: worldName });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, message: err?.message || String(err) });
+    }
+  });
+
   // 1b. 当前世界书全部只读条目（供游玩页右侧「世界书」标签直接查阅，无需切页进写卡工坊）
   router.get('/worlds/:world/entries', async (req: Request, res: Response) => {
     try {
@@ -323,6 +341,7 @@ export function registerRuntimeRoutes(
       const saveKey = `${getUserHandle(stReq)}::${saveId}`;
       orchestrator.stopWriter(saveKey);
       orchestrator.stopBackground(saveKey);
+      await orchestrator.waitStateIdle(saveKey, 3000);
       await fs.rm(saveDir, { recursive: true, force: true });
       await removeSaveActivity(root, saveId);
       res.json({ ok: true, deleted: saveId });
