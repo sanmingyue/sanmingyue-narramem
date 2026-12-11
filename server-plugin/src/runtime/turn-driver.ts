@@ -264,8 +264,8 @@ async function buildDynamicWriterFeed(opts: {
   const sceneFull = await readTextSafe(path.join(opts.saveDir, 'scene.md'));
   addBlock('场景', annotateSceneDateTable(sceneFull, sceneMeta.date || ''));
   addBlock('旁白', opts.narr || (await readTextSafe(turnNarrPath(opts.saveDir, opts.turn))));
-  addBlock('变量', varVisibleText);
-  addBlock('暗账', varSecretText);
+  addBlock('变量', subUser(varVisibleText, opts.userRole));
+  addBlock('暗账', subUser(varSecretText, opts.userRole));
   addBlock('连锁', await readTextSafe(path.join(opts.saveDir, '连锁.md')));
 
   const knowingRaw = await readTextSafe(path.join(opts.saveDir, '知情.md'));
@@ -317,7 +317,9 @@ async function buildDynamicWriterFeed(opts: {
   addBlock('记忆', memChunks.join('\n\n'));
 
   if (hits.length > 0) {
-    const hitText = hits.map((h) => `### ${h.name}\n${subUser(h.staticBody, opts.userRole)}`).join('\n\n');
+    const hitText = hits
+      .map((h) => `### ${subUser(h.name, opts.userRole)}\n${subUser(h.staticBody, opts.userRole)}`)
+      .join('\n\n');
     addBlock('世界书', hitText);
   }
 
@@ -325,7 +327,7 @@ async function buildDynamicWriterFeed(opts: {
     addBlock('性爱现场', await readTextSafe(path.join(opts.saveDir, '性爱', '当前.md')));
   }
 
-  const reminderText = buildWriterReminders(cardMeta['写手提醒'] || [], varState);
+  const reminderText = subUser(buildWriterReminders(cardMeta['写手提醒'] || [], varState), opts.userRole);
   const turnMeta: string[] = [`编号：${padTurn(opts.turn)}｜档位：${opts.tier}`];
   if (opts.note) turnMeta.push(`备注：${opts.note}`);
   if (opts.redoAsk) turnMeta.push(`修改要求：${opts.redoAsk}`);

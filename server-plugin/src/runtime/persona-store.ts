@@ -9,7 +9,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { NarramemError } from '@narramem/shared';
-import { splitFront } from '@narramem/world-core';
+import { splitFront, subUser } from '@narramem/world-core';
 import { sanitizeSegment, type StUserDirectories } from '../kernel/paths.js';
 import { ensureDir, exists, readJsonSafe, readTextSafe, writeAtomic, writeJsonAtomic } from '../kernel/storage-adapter.js';
 import { readStSettings } from '../gateway/st-bridge.js';
@@ -292,6 +292,9 @@ export async function writeSaveUserPersona(
   const body = String(persona.body || '').trim();
   const source = String(persona.source || '').trim();
   const userRole = String(persona.userRole || '').trim();
+  if (/\{\{\s*user\s*\}\}/i.test(userRole)) {
+    throw new NarramemError('INVALID_INPUT', '玩家称呼中严禁包含 {{user}} 占位符', 400);
+  }
 
   if (body || mode === 'narrator') {
     await writeAtomic(
@@ -416,21 +419,23 @@ export async function resolveSaveUserPersona(opts: {
  * 将生效的用户人设与后台演进的梦呓（用户画像）拼成标准 `<用户角色>` 提示词块。
  */
 export function formatUserPersonaBlock(persona: SaveUserPersona, dreamMd = ''): string {
+  const safeName = String(persona.userRole || '玩家').trim() || '玩家';
+  const expand = (s: string) => (/\{\{\s*user\s*\}\}/i.test(safeName) ? s : subUser(s, safeName));
   const parts: string[] = [];
   if (persona.mode === 'narrator') {
-    parts.push(`当前玩家身份：${persona.userRole}（旁白 / 观察者模式：不作为实体角色强行入场，仅以镜头观察与引导剧情推进）`);
+    parts.push(`当前玩家身份：${safeName}（旁白 / 观察者模式：不作为实体角色强行入场，仅以镜头观察与引导剧情推进）`);
   } else {
-    parts.push(`当前玩家角色名：${persona.userRole}`);
+    parts.push(`当前玩家角色名：${safeName}`);
   }
   if (persona.summary) {
-    parts.push(`身份简介：${persona.summary}`);
+    parts.push(`身份简介：${expand(persona.summary)}`);
   }
   if (persona.body) {
-    parts.push(persona.body);
+    parts.push(expand(persona.body));
   }
   const cleanDream = String(dreamMd || '').trim();
   if (cleanDream) {
-    parts.push(`<他怎么表达>\n${cleanDream}\n</他怎么表达>`);
+    parts.push(`<他怎么表达>\n${expand(cleanDream)}\n</他怎么表达>`);
   }
   return `<用户角色>\n${parts.join('\n\n')}\n</用户角色>`;
 }

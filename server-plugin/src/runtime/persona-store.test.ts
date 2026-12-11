@@ -69,13 +69,15 @@ describe('User Persona / Identity Cards Store + ST Native Sync', () => {
     await setDefaultPersonaName(nmRoot, '命运镜头');
     expect((await listNarramemPersonas(nmRoot)).defaultRole).toBe('命运镜头');
 
-    // 验证格式化输出
+    // 验证格式化输出 + 自动展开人设正文里的 {{user}} / {{User}}
     const narratorXml = formatUserPersonaBlock(
-      { userRole: '命运镜头', mode: 'narrator', summary: '纯旁白视角', body: '只观察不入场。', source: 'narramem:命运镜头' },
+      { userRole: '命运镜头', mode: 'narrator', summary: '{{user}}纯旁白视角', body: '{{User}}只观察不入场。', source: 'narramem:命运镜头' },
       '喜欢短句',
     );
     expect(narratorXml).toContain('旁白 / 观察者模式');
-    expect(narratorXml).toContain('只观察不入场。');
+    expect(narratorXml).toContain('命运镜头只观察不入场。');
+    expect(narratorXml).not.toContain('{{user}}');
+    expect(narratorXml).not.toContain('{{User}}');
     expect(narratorXml).toContain('<他怎么表达>');
 
     expect(await deleteNarramemPersona(nmRoot, '命运镜头')).toBe(true);
